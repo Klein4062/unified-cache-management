@@ -177,6 +177,7 @@ private:
     bool initialized_{false};
     // Prevents duplicate background refresh workers.
     bool refreshInProgress_{false};
+    bool numericBinaryNamespace_{false};
     // Last accepted initialization config.
     KvClientConfig config_;
     std::unordered_map<std::uint32_t, std::size_t> valueSizesByGnsid_;

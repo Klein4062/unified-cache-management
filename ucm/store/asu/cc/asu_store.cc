@@ -35,6 +35,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include "kv_client.h"
 #include "kv_metrics/ucm_metrics_backend.h"
@@ -180,6 +181,37 @@ void ReadClientAttr(const Detail::Dictionary& inConfig, const std::string& yamlK
     if (TryGetStringLike(inConfig, yamlKey, value)) { config.clientAttrs[attrKey] = value; }
 }
 
+bool HasRole(std::string_view uniqueId, std::string_view suffix)
+{
+    return uniqueId.size() > suffix.size() &&
+           uniqueId.substr(uniqueId.size() - suffix.size()) == suffix;
+}
+
+struct SharedClientCandidate {
+    std::string groupId;
+    std::weak_ptr<kv::KvClient> client;
+    std::vector<std::string> members;
+
+    std::shared_ptr<kv::KvClient> Join(std::string_view group, std::string_view member)
+    {
+        if (groupId != group || std::find(members.begin(), members.end(), member) != members.end()) {
+            return {};
+        }
+        auto existing = client.lock();
+        if (existing) { members.emplace_back(member); }
+        return existing;
+    }
+};
+
+// Members of a group are set up consecutively on the same thread.
+thread_local SharedClientCandidate pendingSharedClient;
+
+void PublishSharedClient(SharedClientCandidate candidate, const std::shared_ptr<kv::KvClient>& client)
+{
+    candidate.client = client;
+    pendingSharedClient = std::move(candidate);
+}
+
 }  // namespace
 
 kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index)
@@ -196,9 +228,9 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     transportConfig.maxInflightBytes = config.maxInflightBytes;
     transportConfig.providerType = config.transProviderType;
 
-    // Set for all backends including fake
-    const auto kvNsIndex = config.uniqueId.find("_fawa_wa") == std::string::npos ? 0 : 1;
-    transportConfig.attrs["kv_ns_id"] = std::to_string(config.kvNsIds[kvNsIndex]);
+    const auto nsIndex =
+        config.sharedClient || config.uniqueId.find("_fawa_wa") == std::string::npos ? 0U : 1U;
+    transportConfig.attrs["kv_ns_id"] = std::to_string(config.kvNsIds[nsIndex]);
     if (!config.localIp.empty()) { transportConfig.attrs["localIp"] = config.localIp; }
     transportConfig.attrs["sc"] = config.sc ? "true" : "false";
 
@@ -275,18 +307,9 @@ public:
     void SetClientFactory(ClientFactory factory) { clientFactory_ = std::move(factory); }
 #endif
 
-    ~AsuStore() override
-    {
-        // Stop this client's writers, but retain the worker-wide metrics backend.
-        // Other stores (and later recreations) may still use its cached bindings.
-        if (client_) {
-            auto status = client_->Shutdown();
-            if (!status.ok()) { UC_ERROR("Failed to shutdown ASU client: {}.", status.message); }
-        }
-    }
-
     Status Setup(const Detail::Dictionary& inConfig) override
     {
+        auto candidate = std::exchange(pendingSharedClient, {});
         auto config = ParseConfig(inConfig);
         NormalizeAsuShardConfig(config);
         auto status = CheckConfig(config);
@@ -300,17 +323,32 @@ public:
 
         tensorLayout_ = ParseTensorLayout(config.tensorLayout);
         config_ = std::move(config);
-        client_ = CreateClient(config_);
+        bool createClient = true;
+        if (config_.sharedClient) {
+            status = PrepareFawaShared(candidate, createClient);
+            if (status.Failure()) { return status; }
+        }
 
-        auto asuConfig = BuildKvClientConfig(config_);
-        auto asuStatus = config_.configPath.empty()
-                             ? kv::Status::OK()
-                             : kv::KvClientConfig::LoadFromFile(config_.configPath, asuConfig);
-        if (asuStatus.ok()) { asuStatus = client_->Init(asuConfig); }
-        if (!asuStatus.ok()) {
-            UC_ERROR("Failed to init ASU client: {}.", asuStatus.message);
-            client_.reset();
-            return ConvertStatus(asuStatus);
+        if (createClient) {
+            auto client = CreateClient(config_);
+            auto asuConfig = BuildKvClientConfig(config_);
+            auto asuStatus = config_.configPath.empty()
+                                 ? kv::Status::OK()
+                                 : kv::KvClientConfig::LoadFromFile(config_.configPath, asuConfig);
+            if (asuStatus.ok()) {
+                if (config_.sharedClient) {
+                    asuConfig.attrs["key_resolver.binary_numeric_namespace"] = "true";
+                }
+                asuStatus = client->Init(asuConfig);
+            }
+            if (!asuStatus.ok()) {
+                UC_ERROR("Failed to init ASU client: {}.", asuStatus.message);
+                return ConvertStatus(asuStatus);
+            }
+            client_.reset(client.release(), [](kv::KvClient* client) {
+                LogAsuStatus("shutdown client", client->Shutdown());
+                delete client;
+            });
         }
 
         if (config_.deviceId >= 0 && !config_.gpuKvBufferAddrs.empty()) {
@@ -322,13 +360,13 @@ public:
             }
             status = RegisterKVCaches(registrations.data(), registrations.size());
             if (status.Failure()) {
-                LogAsuStatus("shutdown after registration failure", client_->Shutdown());
                 client_.reset();
                 return status;
             }
         }
 
         ShowConfig(config_);
+        if (config_.sharedClient) { PublishSharedClient(std::move(candidate), client_); }
         return Status::OK();
     }
 
@@ -430,6 +468,34 @@ public:
     }
 
 private:
+    Status PrepareFawaShared(SharedClientCandidate& candidate, bool& createClient)
+    {
+        const std::string_view uniqueId = config_.uniqueId;
+        createClient = HasRole(uniqueId, "_fawa_fa");
+        if (!createClient && !HasRole(uniqueId, "_fawa_wa")) {
+            return Status::InvalidParam("asu_shared_client requires a _fawa_fa or _fawa_wa suffix");
+        }
+        if (config_.kvNsIds.size() != 2 || config_.kvNsIds[0] == config_.kvNsIds[1]) {
+            return Status::InvalidParam("kv_ns_ids must contain exactly 2 distinct values");
+        }
+
+        const auto separator = uniqueId.rfind('_');
+        const auto groupId = uniqueId.substr(0, separator);
+        const auto memberId = uniqueId.substr(separator + 1);
+        kvns_ = std::to_string(config_.kvNsIds[createClient ? 0 : 1]);
+        if (createClient) {
+            candidate = {std::string{groupId}, {}, {std::string{memberId}}};
+        } else {
+            client_ = candidate.Join(groupId, memberId);
+            if (!client_) {
+                return Status::InvalidParam(
+                    "shared ASU WA Store requires a preceding FA Store on the same thread and "
+                    "in the same group, with no previous WA Store in the group");
+            }
+        }
+        return Status::OK();
+    }
+
     Status RegisterKVCaches(const KVCacheRegistration* registrations, std::size_t count)
     {
         if (!client_) { return Status::Error("ASU client is not initialized"); }
@@ -546,9 +612,9 @@ private:
                                                "prerequisite event synchronization failed");
             };
         }
-        auto status = store ? client_->StoreAsync(entries.Value(), taskId,
-                                                  kv::IoOptions{{}, std::move(prerequisite)})
-                            : client_->LoadAsync(entries.Value(), taskId);
+        const kv::IoOptions options{kvns_, std::move(prerequisite)};
+        auto status = store ? client_->StoreAsync(entries.Value(), taskId, options)
+                            : client_->LoadAsync(entries.Value(), taskId, options);
         if (!status.ok()) {
             LogAsuStatus("submit task", status);
             return ConvertStatus(status);
@@ -567,6 +633,7 @@ private:
     {
         Config config;
         inConfig.Get("enable_metrics", config.enableMetrics);
+        inConfig.Get("asu_shared_client", config.sharedClient);
         inConfig.Get("asu_mode", config.mode);
         inConfig.Get("asu_config_path", config.configPath);
         inConfig.Get("asu_client_id", config.clientId);
@@ -713,7 +780,7 @@ private:
             })) {
             return Status::InvalidParam("asu_ports values must be in range [1, 65535]");
         }
-        if (config.configPath.empty()) {
+        if (!config.sharedClient && config.configPath.empty()) {
             const auto expectedKvNsCount = config.uniqueId.find("_fawa_") == std::string::npos
                                                ? std::size_t{1}
                                                : std::size_t{2};
@@ -898,7 +965,7 @@ private:
     AsuStatus Query(const std::vector<kv::CacheKey>& keys, kv::QueryResult& result) const
     {
         kv::TaskId taskId = kv::kInvalidTaskId;
-        auto status = client_->QueryAsync(keys, taskId);
+        auto status = client_->QueryAsync(keys, taskId, kv::IoOptions{kvns_, {}});
         if (!status.ok()) { return status; }
 
         kv::TaskResult taskResult;
@@ -1028,7 +1095,8 @@ private:
 
     Config config_;
     TensorLayout tensorLayout_{TensorLayout::MLA};
-    std::unique_ptr<kv::KvClient> client_;
+    std::shared_ptr<kv::KvClient> client_;
+    std::string kvns_;
     mutable std::mutex persistentRegionsMu_;
     std::vector<RegisteredPersistentRegion> persistentRegions_;
 #ifdef ASU_BUILD_TESTS

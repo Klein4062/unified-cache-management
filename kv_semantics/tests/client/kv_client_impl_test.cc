@@ -1728,6 +1728,7 @@ TEST(KvClientImplTest, MemoryRegister_ProviderBindFailureIncludesProviderContext
 
     EXPECT_EQ(status.code, StatusCode::PARTIAL_FAILED);
     EXPECT_NE(status.message.find("providerIndex=1"), std::string::npos);
+    EXPECT_NE(status.message.find("fake provider bind failure"), std::string::npos);
 }
 
 TEST(KvClientImplTest, MemoryRegister_ProviderBindFailureDoesNotCacheResource)
@@ -2503,6 +2504,102 @@ TEST(KvClientImplTest, BinaryRequestsUseTheNamespaceFromTransportConfig)
     ASSERT_TRUE(client->Wait(task, 100, result).ok());
     ASSERT_EQ(state->submittedNamespaceGroups.size(), 1U);
     EXPECT_EQ(state->submittedNamespaceGroups[0].first, 6U);
+}
+
+TEST(KvClientImplTest, NumericBinaryNamespaceRequiresAnExplicitBooleanAttribute)
+{
+    auto client = CreateKvClient(MakeFactory(std::make_shared<TestState>()));
+    auto config = MakeConfig({10});
+    for (const auto* invalid : {"1", "0", "", "True"}) {
+        config.attrs["key_resolver.binary_numeric_namespace"] = invalid;
+        EXPECT_EQ(client->Init(config).code, StatusCode::INVALID_ARGUMENT) << invalid;
+    }
+    config.attrs["key_resolver.binary_numeric_namespace"] = "false";
+    ASSERT_TRUE(client->Init(config).ok());
+    TaskId task = kInvalidTaskId;
+    EXPECT_TRUE(client->QueryAsync({MakeCacheKey("key")}, task, IoOptions{"tenant", {}}).ok());
+    TaskResult result;
+    EXPECT_TRUE(client->Wait(task, 100, result).ok());
+}
+
+TEST(KvClientImplTest, NumericBinaryNamespaceIsUsedByBothSubmitPaths)
+{
+    auto state = std::make_shared<TestState>();
+    auto client = CreateKvClient(MakeFactory(state));
+    auto config = MakeConfig({10});
+    config.transportConfigs.front().attrs["kv_ns_id"] = "6";
+    config.attrs["key_resolver.binary_numeric_namespace"] = "true";
+    ASSERT_TRUE(client->Init(config).ok());
+
+    const auto key = MakeCacheKey("key");
+    const std::vector<KVBuffer> entries{
+        {key, {}, 17}
+    };
+    for (const auto& [text, gnSid] : {
+             std::pair{"0",          0U        },
+             std::pair{"4294967295", UINT32_MAX}
+    }) {
+        const IoOptions options{text, {}};
+        TaskId task = kInvalidTaskId;
+        TaskResult result;
+        ASSERT_TRUE(client->StoreAsync(entries, task, options).ok());
+        ASSERT_TRUE(client->Wait(task, 100, result).ok());
+        EXPECT_EQ(state->submittedNamespaceGroups.back().first, gnSid);
+        ASSERT_TRUE(client->QueryAsync({key}, task, options).ok());
+        ASSERT_TRUE(client->Wait(task, 100, result).ok());
+        EXPECT_EQ(state->submittedNamespaceGroups.back().first, gnSid);
+        ASSERT_EQ(state->submittedResolvedKeys.size(), 1U);
+        EXPECT_EQ(state->submittedResolvedKeys.front().keyBytes, *key.TryGetBinaryKey());
+    }
+    const IoOptions invalid{"4294967296", {}};
+    TaskId task = kInvalidTaskId;
+    const auto submissions = state->submittedNamespaceGroups.size();
+    EXPECT_EQ(client->StoreAsync(entries, task, invalid).code, StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(client->QueryAsync({key}, task, invalid).code, StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(task, kInvalidTaskId);
+    EXPECT_EQ(state->submittedNamespaceGroups.size(), submissions);
+}
+
+TEST(KvClientImplTest, BlockingPrerequisiteCanDelayAnotherNamespacePastItsWaitTimeout)
+{
+    const auto key = MakeCacheKey("shared-client-key");
+    const std::vector<KVBuffer> entries{
+        {key, {}}
+    };
+    auto client = CreateKvClient(MakeFactory(std::make_shared<TestState>()));
+    auto config = MakeConfig({10});
+    config.attrs["key_resolver.binary_numeric_namespace"] = "true";
+    ASSERT_TRUE(client->Init(config).ok());
+
+    const auto entered = std::make_shared<std::promise<void>>();
+    auto callbackEntered = entered->get_future();
+    // Destroying the promise also unblocks the callback on an early test exit,
+    // before client destruction joins the worker.
+    std::promise<void> release;
+    const IoOptions fa{"0", [entered, resume = release.get_future().share()] {
+                           entered->set_value();
+                           resume.wait();
+                           return Status::OK();
+                       }};
+    const IoOptions wa{"4294967295", {}};
+
+    TaskId faTask = kInvalidTaskId;
+    ASSERT_TRUE(client->StoreAsync(entries, faTask, fa).ok());
+    ASSERT_EQ(callbackEntered.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    TaskId waTask = kInvalidTaskId;
+    ASSERT_TRUE(client->StoreAsync(entries, waTask, wa).ok());
+
+    TaskResult result;
+    EXPECT_EQ(client->Wait(waTask, 10, result).code, StatusCode::TIMEOUT);
+    EXPECT_EQ(client->Wait(waTask, 10, result).code, StatusCode::TASK_NOT_FOUND);
+    release.set_value();
+
+    ASSERT_TRUE(client->Wait(faTask, 1000, result).ok());
+    EXPECT_TRUE(result.status.ok());
+    TaskId next = kInvalidTaskId;
+    ASSERT_TRUE(client->QueryAsync({key}, next, wa).ok());
+    ASSERT_TRUE(client->Wait(next, 1000, result).ok());
+    EXPECT_TRUE(result.status.ok());
 }
 
 TEST(KvClientImplTest, EveryOperationUsesPerKeyNamespacesAndPreservesCallerOffsets)
