@@ -16,7 +16,6 @@ struct Config {
     // Controls this store's native ASU metrics and KV backend installation.
     // Does not filter KV samples or disable a process-wide KV backend.
     bool enableMetrics{true};
-    bool sharedClient{false};
     std::string mode{"client"};
     std::string configPath;
     std::string clientId{"ucm-asu-store"};
@@ -27,7 +26,6 @@ struct Config {
     std::vector<ssize_t> asuPorts;
     std::string localIp;
     std::string asuNamePrefix{"asu"};
-    std::vector<std::uint32_t> kvNsIds;
     std::uint64_t waitTimeoutMs{100};
     std::uint64_t queryTimeoutMs{500};
     std::uint64_t maxErrorCount{2};

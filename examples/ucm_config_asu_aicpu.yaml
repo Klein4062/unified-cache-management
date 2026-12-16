@@ -27,28 +27,19 @@ ucm_connectors:
         - "eid:00112233445566778899aabbccddee00"
       # Do not set device_id here; each TP worker uses its current ACL logical device.
       asu_shared_provider: 0
-      # A single unshared Store uses the physical ID below. If omitted, it
-      # uses the external kv_ns_id or defaults to 0.
-      asu_shared_client: false
-      kv_ns_ids: [1]
-      # For shared FAWA, replace BOTH settings above with the following.
-      # The connector must create both Stores.
-      # asu_shared_client: true
+      # Use one Connector and one client configuration per process. All live
+      # Stores share the first successfully initialized client across threads.
+      # For a single Store, quote numeric names. Migrating from [1] to "1"
+      # hashes the text to a different physical ID. Expect a cold cache.
+      kv_ns_ids: "1"
+      # For FAWA, replace the scalar above with distinct names. A single
+      # name or repeated names give FA and WA no namespace isolation.
       # kv_ns_ids:
-      #   '*_fawa_fa': '100'
-      #   '*_fawa_wa': '101'
-      # Each unique_id must match exactly one case-sensitive key (exact ID
-      # or leading * plus a fixed suffix). Only a single Store may use
-      # {'*': '100'} for any nonempty ID. Use distinct nonempty strings.
-      # Both modes hash dictionary values with HashNamespace. Switching modes
-      # with the same mapping preserves access. Migrating from [100] to '100'
-      # changes the physical ID to 3487791290. Plan for cold caches and check
-      # for hash collisions before deployment.
-      # Any member can create the client first. We recommend creating each
-      # group consecutively on one thread and starting with the same member.
-      # On that thread, an unfinished group can share its client with another
-      # engine using the same mapping (key order is ignored). Group prefixes
-      # do not isolate clients, e.g. A_fawa_fa followed by B_fawa_wa.
+      #   fa: "100"
+      #   wa: "101"
+      # Keys match the nonempty text after the last '_' in unique_id
+      # exactly (case-sensitive, no wildcards or '_' in the suffix).
+      # Omitting kv_ns_ids uses the transport's configured kv_ns_id or 0.
       asu_sc: false
 
       asu_router_type: "RING_HASH"

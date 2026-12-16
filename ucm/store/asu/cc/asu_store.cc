@@ -35,9 +35,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include "kv_client.h"
 #include "kv_metrics/ucm_metrics_backend.h"
@@ -183,99 +181,39 @@ void ReadClientAttr(const Detail::Dictionary& inConfig, const std::string& yamlK
     if (TryGetStringLike(inConfig, yamlKey, value)) { config.clientAttrs[attrKey] = value; }
 }
 
-using NamespaceRules = std::unordered_map<std::string, std::string>;
-
-struct NamespaceSelection {
-    NamespaceRules rules;
-    std::string matchedKey;
-};
-
-Status ResolveNamespace(const Detail::Dictionary& inConfig, Config& config,
-                        NamespaceSelection& selection)
+Status ResolveNamespace(const Detail::Dictionary& inConfig, const std::string& uniqueId,
+                        std::string& kvns)
 {
-    const std::string_view id = config.uniqueId;
-    const bool multiStore = id.find("_fawa_") != std::string_view::npos;
     if (!inConfig.Contains("kv_ns_ids")) {
-        if (config.sharedClient || multiStore) {
-            return Status::InvalidParam("kv_ns_ids is required for shared or multi-Store setup");
-        }
+        kvns.clear();
         return Status::OK();
     }
-
-    auto& rules = selection.rules;
     try {
-        inConfig.Get("kv_ns_ids", rules);
+        inConfig.Get("kv_ns_ids", kvns);
     } catch (const std::bad_any_cast&) {
-        if (config.sharedClient) {
-            return Status::InvalidParam("asu_shared_client requires a kv_ns_ids dictionary");
-        }
+        std::unordered_map<std::string, std::string> rules;
         try {
-            inConfig.GetNumbers("kv_ns_ids", config.kvNsIds);
+            inConfig.Get("kv_ns_ids", rules);
         } catch (const std::bad_any_cast&) {
-            return Status::InvalidParam("kv_ns_ids must be a dictionary or an integer list");
+            return Status::InvalidParam("kv_ns_ids must be a string or a dictionary of strings");
         }
-        const auto expected = multiStore ? 2U : 1U;
-        if (config.configPath.empty() && config.kvNsIds.size() != expected) {
-            return Status::InvalidParam("kv_ns_ids must contain exactly {} value(s)", expected);
-        }
-        return Status::OK();
-    }
-
-    if (rules.empty()) {
-        return Status::InvalidParam("kv_ns_ids must be a nonempty dictionary of strings");
-    }
-    if (multiStore && rules.size() == 1) {
-        return Status::InvalidParam("kv_ns_ids needs at least two rules for multi-Store setup");
-    }
-    std::unordered_set<std::string_view> namespaces;
-    for (const auto& [key, value] : rules) {
-        if (key.empty() || value.empty() || !namespaces.insert(value).second) {
+        const auto pos = uniqueId.rfind('_');
+        if (pos == std::string::npos || pos + 1 == uniqueId.size()) {
             return Status::InvalidParam(
-                "kv_ns_ids requires nonempty keys and distinct nonempty values");
+                "kv_ns_ids dictionary requires a nonempty suffix after '_' in unique_id");
         }
-        if (key.find('*', 1) != std::string::npos || (key == "*" && rules.size() != 1)) {
-            return Status::InvalidParam("Invalid wildcard in kv_ns_ids rule '{}'", key);
+        const auto it = rules.find(uniqueId.substr(pos + 1));
+        if (it == rules.end()) {
+            return Status::InvalidParam("No kv_ns_ids rule matches unique_id '{}'", uniqueId);
         }
-        bool matches = id == key;
-        if (key.front() == '*') {
-            const auto suffix = std::string_view(key).substr(1);
-            matches = !id.empty() && id.size() >= suffix.size() &&
-                      id.substr(id.size() - suffix.size()) == suffix;
-        }
-        if (!matches) { continue; }
-        if (!selection.matchedKey.empty()) {
-            return Status::InvalidParam("Multiple kv_ns_ids rules match unique_id '{}'", id);
-        }
-        selection.matchedKey = key;
+        kvns = it->second;
     }
-    if (selection.matchedKey.empty()) {
-        return Status::InvalidParam("No kv_ns_ids rule matches unique_id '{}'", id);
-    }
+    if (kvns.empty()) { return Status::InvalidParam("kv_ns_ids namespace must not be empty"); }
     return Status::OK();
 }
 
-struct SharedClientCandidate {
-    std::weak_ptr<kv::KvClient> client;
-    NamespaceRules rules;
-    std::unordered_set<std::string> joinedKeys;
-
-    std::shared_ptr<kv::KvClient> Join(NamespaceSelection& selection)
-    {
-        std::shared_ptr<kv::KvClient> existing;
-        if (rules == selection.rules && !joinedKeys.count(selection.matchedKey)) {
-            existing = client.lock();
-        }
-        if (!existing) {
-            rules = std::move(selection.rules);
-            joinedKeys.clear();
-        }
-        joinedKeys.insert(std::move(selection.matchedKey));
-        return existing;
-    }
-};
-
-// Consecutive shared Stores on this thread can join until every rule has been used.
-thread_local SharedClientCandidate pendingSharedClient;
+std::mutex sharedClientMu;
+std::weak_ptr<kv::KvClient> sharedClient;
 
 }  // namespace
 
@@ -293,10 +231,6 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     transportConfig.maxInflightBytes = config.maxInflightBytes;
     transportConfig.providerType = config.transProviderType;
 
-    if (config.configPath.empty() && !config.kvNsIds.empty()) {
-        const auto nsIndex = config.uniqueId.find("_fawa_wa") == std::string::npos ? 0U : 1U;
-        transportConfig.attrs["kv_ns_id"] = std::to_string(config.kvNsIds[nsIndex]);
-    }
     if (!config.localIp.empty()) { transportConfig.attrs["localIp"] = config.localIp; }
     transportConfig.attrs["sc"] = config.sc ? "true" : "false";
 
@@ -375,12 +309,10 @@ public:
 
     Status Setup(const Detail::Dictionary& inConfig) override
     {
-        // Consume the candidate before validation. Only successful shared setup republishes it.
-        auto candidate = std::exchange(pendingSharedClient, {});
         auto config = ParseConfig(inConfig);
         NormalizeAsuShardConfig(config);
-        NamespaceSelection selection;
-        auto status = ResolveNamespace(inConfig, config, selection);
+        std::string kvns;
+        auto status = ResolveNamespace(inConfig, config.uniqueId, kvns);
         if (status.Failure()) { return status; }
         status = CheckConfig(config);
         if (status.Failure()) { return status; }
@@ -391,47 +323,27 @@ public:
             kv::metrics::EnsureUcmKvMetricsInstalled();
         }
 
-        tensorLayout_ = ParseTensorLayout(config.tensorLayout);
-        config_ = std::move(config);
-        kvns_ = selection.rules.empty() ? std::string{} : selection.rules.at(selection.matchedKey);
-        if (config_.sharedClient) { client_ = candidate.Join(selection); }
-        if (!config_.sharedClient || !client_) {
-            auto client = CreateClient(config_);
-            auto asuConfig = BuildKvClientConfig(config_);
-            auto asuStatus = config_.configPath.empty()
-                                 ? kv::Status::OK()
-                                 : kv::KvClientConfig::LoadFromFile(config_.configPath, asuConfig);
-            if (asuStatus.ok()) { asuStatus = client->Init(asuConfig); }
-            if (!asuStatus.ok()) {
-                UC_ERROR("Failed to init ASU client: {}.", asuStatus.message);
-                return ConvertStatus(asuStatus);
-            }
-            // Shut down the client when its last owner releases it.
-            client_.reset(client.release(), [](kv::KvClient* client) {
-                LogAsuStatus("shutdown client", client->Shutdown());
-                delete client;
-            });
-        }
+        const auto layout = ParseTensorLayout(config.tensorLayout);
+        std::shared_ptr<kv::KvClient> client;
+        status = AcquireClient(config, client);
+        if (status.Failure()) { return status; }
 
-        if (config_.deviceId >= 0 && !config_.gpuKvBufferAddrs.empty()) {
-            std::vector<KVCacheRegistration> registrations;
-            registrations.reserve(config_.gpuKvBufferAddrs.size());
-            for (std::size_t index = 0; index < config_.gpuKvBufferAddrs.size(); ++index) {
+        std::vector<KVCacheRegistration> registrations;
+        if (config.deviceId >= 0 && !config.gpuKvBufferAddrs.empty()) {
+            registrations.reserve(config.gpuKvBufferAddrs.size());
+            for (std::size_t index = 0; index < config.gpuKvBufferAddrs.size(); ++index) {
                 registrations.push_back(
-                    {config_.gpuKvBufferAddrs[index], config_.gpuKvBufferSizes[index]});
-            }
-            status = RegisterKVCaches(registrations.data(), registrations.size());
-            if (status.Failure()) {
-                client_.reset();
-                return status;
+                    {config.gpuKvBufferAddrs[index], config.gpuKvBufferSizes[index]});
             }
         }
+        status = RegisterKVCaches(*client, config.deviceId, registrations);
+        if (status.Failure()) { return status; }
 
+        tensorLayout_ = layout;
+        config_ = std::move(config);
+        kvns_ = std::move(kvns);
+        client_ = std::move(client);
         ShowConfig(config_);
-        if (config_.sharedClient && candidate.joinedKeys.size() < candidate.rules.size()) {
-            candidate.client = client_;
-            pendingSharedClient = std::move(candidate);
-        }
         return Status::OK();
     }
 
@@ -533,25 +445,52 @@ public:
     }
 
 private:
-    Status RegisterKVCaches(const KVCacheRegistration* registrations, std::size_t count)
+    Status AcquireClient(const Config& config, std::shared_ptr<kv::KvClient>& client)
     {
-        if (!client_) { return Status::Error("ASU client is not initialized"); }
+        std::lock_guard<std::mutex> lock(sharedClientMu);
+        client = sharedClient.lock();
+        if (client) { return Status::OK(); }
 
+        auto created = CreateClient(config);
+        auto asuConfig = BuildKvClientConfig(config);
+        auto status = config.configPath.empty()
+                          ? kv::Status::OK()
+                          : kv::KvClientConfig::LoadFromFile(config.configPath, asuConfig);
+        if (status.ok()) { status = created->Init(asuConfig); }
+        if (!status.ok()) {
+            UC_ERROR("Failed to init ASU client: {}.", status.message);
+            return ConvertStatus(status);
+        }
+        client.reset(created.release(), [](kv::KvClient* client) {
+            LogAsuStatus("shutdown client", client->Shutdown());
+            delete client;
+        });
+        sharedClient = client;
+        return Status::OK();
+    }
+
+    Status RegisterKVCaches(kv::KvClient& client, std::int32_t deviceId,
+                            const std::vector<KVCacheRegistration>& registrations)
+    {
         std::vector<kv::MemoryRegion> regions;
-        regions.reserve(count);
-        for (std::size_t index = 0; index < count; ++index) {
-            if (registrations[index].addr == 0 || registrations[index].size == 0) { continue; }
+        regions.reserve(registrations.size());
+        for (const auto& registration : registrations) {
+            if (registration.addr == 0 || registration.size == 0) { continue; }
             kv::MemoryRegion region;
             region.memoryType = kv::MemoryType::DEVICE;
-            region.addr = static_cast<std::uint64_t>(registrations[index].addr);
-            region.size = static_cast<std::uint64_t>(registrations[index].size);
-            region.deviceId = config_.deviceId;
+            region.addr = static_cast<std::uint64_t>(registration.addr);
+            region.size = static_cast<std::uint64_t>(registration.size);
+            region.deviceId = deviceId;
             regions.emplace_back(region);
         }
-        if (regions.empty()) { return Status::OK(); }
+        if (regions.empty()) {
+            std::lock_guard<std::mutex> lock(persistentRegionsMu_);
+            persistentRegions_.clear();
+            return Status::OK();
+        }
 
         std::vector<kv::RegisteredMemory> registeredRegions;
-        auto status = client_->RegisterRegions(regions, registeredRegions);
+        auto status = client.RegisterRegions(regions, registeredRegions);
         if (!status.ok()) {
             LogAsuStatus("register persistent regions", status);
             return ConvertStatus(status);
@@ -670,7 +609,6 @@ private:
     {
         Config config;
         inConfig.Get("enable_metrics", config.enableMetrics);
-        inConfig.Get("asu_shared_client", config.sharedClient);
         inConfig.Get("asu_mode", config.mode);
         inConfig.Get("asu_config_path", config.configPath);
         inConfig.Get("asu_client_id", config.clientId);
@@ -1088,11 +1026,7 @@ private:
         UC_INFO("Set AsuStore::UseBatchIoForSingleKey to {}.", config.useBatchIoForSingleKey);
         UC_INFO("Set AsuStore::AsuIds to {}.", config.asuIds);
         UC_INFO("Set AsuStore::AsuIps to {}.", config.asuIps);
-        if (!kvns_.empty()) {
-            UC_INFO("AsuStore uses a per-request namespace.");
-        } else if (!config.kvNsIds.empty() && config.configPath.empty()) {
-            UC_INFO("Set AsuStore::KvNsIds to {}.", config.kvNsIds);
-        }
+        UC_INFO("Set AsuStore::KvNs to {}.", kvns_);
         UC_INFO("Set AsuStore::ShardSize to {}.", config.shardSize);
         UC_INFO("Set AsuStore::BlockSize to {}.", config.blockSize);
         UC_INFO("Set AsuStore::TensorSizes to {}.", config.tensorSizes);
@@ -1109,8 +1043,6 @@ private:
     kv::MRHandle FindPersistentHandle(const kv::MemoryRegion& region) const
     {
         std::lock_guard<std::mutex> lock(persistentRegionsMu_);
-        // Search this Store's registrations even when the client is shared.
-        // Regions may overlap, but a single region must cover the entire buffer.
         for (const auto& persistent : persistentRegions_) {
             if (region.addr < persistent.region.addr || region.size > persistent.region.size) {
                 continue;

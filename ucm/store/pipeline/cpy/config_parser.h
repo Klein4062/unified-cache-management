@@ -41,18 +41,13 @@ public:
             std::string key = pybind11::cast<std::string>(keyObj);
             // Stack parses this section separately into a typed health configuration.
             if (key == "store_health") { continue; }
-            if (key == "kv_ns_ids") {
-                if (pybind11::isinstance<pybind11::list>(valObj)) {
-                    ParseNamespaceList(dictionary,
-                                       pybind11::reinterpret_borrow<pybind11::list>(valObj));
-                } else {
-                    dictionary.Set(key, ParseNamespaceRules(valObj));
-                }
-                continue;
-            }
             if (TryParseScalar(dictionary, key, valObj)) { continue; }
             if (pybind11::isinstance<pybind11::list>(valObj) &&
                 TryParseList(dictionary, key, pybind11::cast<pybind11::list>(valObj))) {
+                continue;
+            }
+            if (pybind11::isinstance<pybind11::dict>(valObj) &&
+                TryParseDict(dictionary, key, pybind11::cast<pybind11::dict>(valObj))) {
                 continue;
             }
             return Status::InvalidParam("Unsupported config value type for key({})", key);
@@ -61,42 +56,6 @@ public:
     }
 
 private:
-    // ASU Setup must consume the pending shared client even when the rules are invalid.
-    // Use the same invalid list type as TryParseList for an empty list.
-    static void ParseNamespaceList(Detail::Dictionary& dictionary, const pybind11::list& list)
-    {
-        for (auto item : list) {
-            if (!pybind11::isinstance<pybind11::int_>(item) ||
-                pybind11::isinstance<pybind11::bool_>(item)) {
-                dictionary.Set("kv_ns_ids", std::vector<std::any>{});
-                return;
-            }
-        }
-        try {
-            TryParseList(dictionary, "kv_ns_ids", list);
-        } catch (const pybind11::cast_error&) {
-            // An integer outside the ssize_t range invalidates the whole list.
-            dictionary.Set("kv_ns_ids", std::vector<std::any>{});
-        }
-    }
-
-    // Return an empty map for invalid input so no partial mapping can be accepted.
-    static std::unordered_map<std::string, std::string> ParseNamespaceRules(
-        const pybind11::handle& obj)
-    {
-        if (!pybind11::isinstance<pybind11::dict>(obj)) { return {}; }
-        std::unordered_map<std::string, std::string> rules;
-        for (auto entry : pybind11::reinterpret_borrow<pybind11::dict>(obj)) {
-            if (!pybind11::isinstance<pybind11::str>(entry.first) ||
-                !pybind11::isinstance<pybind11::str>(entry.second)) {
-                return {};
-            }
-            rules.emplace(pybind11::cast<std::string>(entry.first),
-                          pybind11::cast<std::string>(entry.second));
-        }
-        return rules;
-    }
-
     template <typename T>
     static std::vector<T> ParseList(const pybind11::list& list)
     {
@@ -151,6 +110,21 @@ private:
             return true;
         }
         return false;
+    }
+    static bool TryParseDict(Detail::Dictionary& dictionary, const std::string& key,
+                             const pybind11::dict& dict)
+    {
+        std::unordered_map<std::string, std::string> values;
+        for (auto item : dict) {
+            if (!pybind11::isinstance<pybind11::str>(item.first) ||
+                !pybind11::isinstance<pybind11::str>(item.second)) {
+                return false;
+            }
+            values.emplace(pybind11::cast<std::string>(item.first),
+                           pybind11::cast<std::string>(item.second));
+        }
+        dictionary.Set(key, values);
+        return true;
     }
 };
 

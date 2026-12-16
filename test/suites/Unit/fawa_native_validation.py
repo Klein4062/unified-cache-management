@@ -148,7 +148,6 @@ def validate_namespace_map(stack, directory, key):
                   - ucm_connector_name: UcmPipelineStore
                     ucm_connector_config:
                       store_pipeline: ASU
-                      asu_shared_client: true
                       kv_ns_ids: {ids}
                       asu_ids: [1]
                       asu_trans_provider_backend: fake
@@ -166,22 +165,20 @@ def validate_namespace_map(stack, directory, key):
             "ucm_connector_config"
         ]
 
-    config = load_config("{'*_fa': '100', '*_wa': '101', 'explicit_writer_csa': '102'}")
+    config = load_config("{fa: '100', wa: '101', csa: '102'}")
     # Physical NSIDs from xxHash32 of the decimal text with seed 5381.
     expected = {"fa": (3487791290, 17), "wa": (1384650386, 34), "csa": (2006585211, 51)}
     buffers = {member: np.zeros(4096, dtype=np.uint8) for member in expected}
-    backend, fresh_backend = directory / "explicit", directory / "explicit-fresh"
+    backend = directory / "explicit"
     backend.mkdir()
-    fresh_backend.mkdir()
 
-    # Emulate a connector that creates three Stores with the same YAML config.
-    def create_member(member, group, path, store_config=config):
+    def create_member(member, prefix, store_config=config):
         buf = buffers[member]
         return stack(
             dict(
                 store_config,
-                unique_id=f"{group}_{member}",
-                asu_fake_backend_path=str(path),
+                unique_id=f"{prefix}_{member}",
+                asu_fake_backend_path=str(backend),
                 device_id=0,
                 gpu_kv_buffer_addrs=[buf.ctypes.data],
                 gpu_kv_buffer_sizes=[buf.nbytes],
@@ -189,10 +186,7 @@ def validate_namespace_map(stack, directory, key):
         )
 
     write_order = ("csa", "wa", "fa")
-    writers = [
-        create_member(member, "explicit_writer", backend if i == 0 else fresh_backend)
-        for i, member in enumerate(write_order)
-    ]
+    writers = [create_member(member, "explicit_writer") for member in write_order]
     for member, store in zip(write_order, writers):
         namespace, value = expected[member]
         buf = buffers[member]
@@ -201,55 +195,34 @@ def validate_namespace_map(stack, directory, key):
         store.wait(store.dump_data(key, [0], [[buf.ctypes.data]]))
         assert len(list((backend / f"asu-{namespace}").glob("*.bin"))) == 1
 
-    unshared = dict(config, asu_shared_client=False)
-    readers = [
-        create_member(member, "explicit_writer", backend, unshared)
-        for member in expected
-    ]
-    for member, store in zip(expected, readers):
+    for member in expected:
+        store = create_member(member, "reader")
         buf = buffers[member]
         buf[:512] = 0
         assert store.lookup(key).tolist() == [True]
         store.wait(store.load_data(key, [0], [[buf.ctypes.data]]))
         assert np.all(buf[:512] == expected[member][1])
 
-    # Existing readers and writers remain live while a new group starts.
-    fresh = [
-        create_member(member, "explicit_writer", fresh_backend)
-        for member in ("fa", "csa")
-    ]
-    assert all(store.lookup(key).tolist() == [False] for store in fresh)
-    assert all(store.lookup(key).tolist() == [True] for store in readers)
-
-    for ids in ("{'*_fa': 100}", "{1: '100'}", "{'*_fa': false}", "[100, 101]"):
-        reject(
-            lambda: create_member("fa", "explicit_writer", backend, load_config(ids))
-        )
-    for shared in (False, True):
-        single = dict(load_config("{'*': '100'}"), asu_shared_client=shared)
-        wildcard = create_member("fa", "single", backend, single)
-        assert wildcard.lookup(key).tolist() == [True]
-    physical = create_member("fa", "single", backend, dict(unshared, kv_ns_ids=[100]))
-    assert physical.lookup(key).tolist() == [False]
-    default = dict(unshared)
+    for ids in ("{fa: 100}", "{1: '100'}", "{fa: false}", "[100, 101]", "100"):
+        reject(lambda: create_member("fa", "writer", load_config(ids)))
+    single = create_member("fa", "single", load_config("'100'"))
+    assert single.lookup(key).tolist() == [True]
+    default = dict(config)
     del default["kv_ns_ids"]
-    single = create_member("fa", "single", backend, default)
-    single.wait(single.dump_data(key, [0], [[buffers["fa"].ctypes.data]]))
+    store = create_member("fa", "default", default)
+    assert store.lookup(key).tolist() == [False]
+    store.wait(store.dump_data(key, [0], [[buffers["fa"].ctypes.data]]))
     assert len(list((backend / "asu-0").glob("*.bin"))) == 1
-    shared_default = dict(default, asu_shared_client=True)
-    reject(lambda: create_member("fa", "single", backend, shared_default))
-    print(
-        "PASS T6 YAML FA/WA/CSA, exact and suffix keys, shared writes, unshared reads"
-    )
+    print("PASS T6 YAML FA/WA/CSA, numeric text hashes, scalar and default namespaces")
 
 
-def validate(env, directory, baseline):
+def validate(env, directory, stack):
     key = [b"x" * 16]
     a, b = [np.zeros(8192, dtype=np.uint8) for _ in range(2)]
+    backend = directory / "shared"
+    backend.mkdir()
 
-    def worker(shared=True, *, fa_only=False, before_bad_wa=None):
-        backend = directory / ("shared" if shared else "legacy")
-        backend.mkdir(exist_ok=True)
+    def worker(*, fa_only=False, before_bad_wa=None):
         w = env.UCMFAWAConnector()
         w._role, w.device_id, w.unique_id = "worker", 0, "engine"
         w.connector_configs = [
@@ -257,12 +230,7 @@ def validate(env, directory, baseline):
                 "ucm_connector_name": "UcmPipelineStore",
                 "ucm_connector_config": {
                     "store_pipeline": "ASU",
-                    "asu_shared_client": shared,
-                    "kv_ns_ids": (
-                        {"*_fawa_fa": "0", "*_fawa_wa": "4294967295"}
-                        if shared
-                        else [0, 2**32 - 1]
-                    ),
+                    "kv_ns_ids": {"fa": "0", "wa": "4294967295"},
                     "asu_ids": [1],
                     "asu_ips": ["fake_backend"],
                     "asu_ports": [19001],
@@ -306,35 +274,23 @@ def validate(env, directory, baseline):
         w.register_kv_caches({"fa": Tensor(a), "wa": Tensor(b)})
         return w
 
-    def stack(config):
-        return env.UcmConnectorFactoryV1.create_connector("UcmPipelineStore", config)
-
-    for shared in [False] if baseline else [False, True]:
-        w = worker(shared)
-        fa, wa = w.fa_store, w.wa_store
-        buffers = [(fa, a, 17 if shared else 51), (wa, b, 34 if shared else 68)]
-        for store, buf, value in buffers:
-            assert store.lookup(key).tolist() == [False]
-            buf[:512] = value
-            store.wait(
-                store.dump_data(key, [0], [[buf.ctypes.data]], w._get_event_handle())
-            )
-        for store, buf, value in buffers:
-            assert store.lookup(key).tolist() == [True]
-            buf[1024:1536] = 0
-            store.wait(store.load_data(key, [0], [[buf.ctypes.data + 1024]]))
-            assert np.all(buf[1024:1536] == value)
-        backend = Path(fa.config["asu_fake_backend_path"])
-        # Shared mode hashes the decimal texts "0" and "4294967295" with seed 5381.
-        physical_nsids = (1491261040, 4173614456) if shared else (0, 2**32 - 1)
-        for ns in physical_nsids:
-            assert len(list((backend / f"asu-{ns}").glob("*.bin"))) == 1
-        print(
-            f"PASS T1 shared={shared}, physical NSIDs {physical_nsids[0]}/{physical_nsids[1]}, "
-            f"same key bytes, payloads {buffers[0][2]}/{buffers[1][2]}"
+    w = worker()
+    fa, wa = w.fa_store, w.wa_store
+    buffers = [(fa, a, 17), (wa, b, 34)]
+    for store, buf, value in buffers:
+        assert store.lookup(key).tolist() == [False]
+        buf[:512] = value
+        store.wait(
+            store.dump_data(key, [0], [[buf.ctypes.data]], w._get_event_handle())
         )
-    if baseline:
-        return
+    for store, buf, value in buffers:
+        assert store.lookup(key).tolist() == [True]
+        buf[1024:1536] = 0
+        store.wait(store.load_data(key, [0], [[buf.ctypes.data + 1024]]))
+        assert np.all(buf[1024:1536] == value)
+    for ns in (1491261040, 4173614456):
+        assert len(list((backend / f"asu-{ns}").glob("*.bin"))) == 1
+    print("PASS T1 same key, physical NSIDs 1491261040/4173614456, payloads 17/34")
 
     cfg_f, cfg_w = fa.config, wa.config
     assert cfg_f["gpu_kv_buffer_addrs"] == [a.ctypes.data]
@@ -345,30 +301,15 @@ def validate(env, directory, baseline):
     def alternate(config):
         return dict(config, asu_fake_backend_path=str(empty))
 
-    def assert_fresh(config):
-        # A reused client would see the populated backend of the prior Store.
-        assert stack(alternate(config)).lookup(key).tolist() == [False]
+    def assert_shared(config):
+        # Probe the first client's backend even when a later Store requests another.
+        assert stack(alternate(config)).lookup(key).tolist() == [True]
 
-    reverse = stack(cfg_w)
-    assert stack(alternate(cfg_f)).lookup(key).tolist() == [True]
-    assert_fresh(cfg_w)
-    expired = stack(cfg_f)
-    del expired
-    gc.collect()
-    assert_fresh(cfg_w)
     alone = worker(fa_only=True)
     assert alone.wa_store is None and alone.fa_store.lookup(key).tolist() == [True]
     with ThreadPoolExecutor(max_workers=1) as pool:
-        pool.submit(assert_fresh, cfg_w).result()
-    partner = stack(alternate(cfg_w))
-    del alone
-    assert partner.lookup(key).tolist() == [True]
-    first = stack(cfg_w)
-    duplicate = stack(alternate(cfg_w))
-    assert (
-        duplicate.lookup(key).tolist() == stack(cfg_f).lookup(key).tolist() == [False]
-    )
-    assert first.lookup(key).tolist() == reverse.lookup(key).tolist() == [True]
+        pool.submit(assert_shared, cfg_w).result()
+    assert_shared(cfg_w)
     scheduler = worker(fa_only=True)
     scheduler._role = "scheduler"
     scheduler.window_group_ids = (1,)
@@ -376,92 +317,53 @@ def validate(env, directory, baseline):
     sw = scheduler._create_wa_store(None)
     assert "device_id" not in sf.config and sf.lookup(key).tolist() == [True]
     assert sw.lookup(key).tolist() == [True]
-    print(
-        "PASS T2 Worker FA-only, WA-first, thread isolation, duplicate starts fresh, Scheduler"
-    )
+    print("PASS T2 Worker FA-only, cross-thread reuse, duplicate Store, Scheduler")
 
     for addr, size in ((0, 0), (-1, 512), (4096, -1)):
         invalid = {"gpu_kv_buffer_addrs": [addr], "gpu_kv_buffer_sizes": [size]}
         reject(lambda: stack(sf.config | invalid), "invalid GPU KV cache range")
-        assert_fresh(sw.config)
+        assert_shared(sw.config)
         valid_fa = stack(sf.config)
         reject(lambda: stack(sw.config | invalid), "invalid GPU KV cache range")
-        assert_fresh(sw.config)
+        assert_shared(sw.config)
         del valid_fa
-    print(
-        "PASS Scheduler FA/WA reject invalid ranges and consume the pending candidate"
+    print("PASS Scheduler FA/WA reject invalid ranges without disrupting live Stores")
+
+    assert stack(dict(cfg_f, extra_metadata={"a": "b"})).lookup(key).tolist() == [True]
+    reject(
+        lambda: stack(dict(cfg_f, extra_metadata={"a": "b", "c": 1})),
+        "Unsupported config value type for key(extra_metadata)",
     )
-    for invalid in (0, 1, "true", "false"):
-        first = stack(cfg_f)
-        reject(lambda: stack(dict(cfg_f, asu_shared_client=invalid)))
-        assert_fresh(cfg_w)
-    for shared in (False, True):
-        missing = dict(cfg_f, asu_shared_client=shared)
-        del missing["kv_ns_ids"]
-        reject(lambda: stack(missing))
-        for ids in (
-            {},
-            {"*": "one"},
-            {"*_fawa_fa": "one"},
-            {"*_fawa_FA": "one", "*_wa": "two"},
-            {"*_fa": "one", "engine_fawa_fa": "two"},
-            {"*_fa": "one", "engine*wa": "two"},
-            {"*_fa": "one", "**_wa": "two"},
-            {"*_fa": "one", "*_wa": "one"},
-            {"*_fa": "", "*_wa": "two"},
-        ):
-            reject(lambda: stack(dict(missing, kv_ns_ids=ids)), "kv_ns_ids")
-    for patch in (
-        {"unique_id": "engine_fawa_wa_extra"},
-        {"unique_id": ""},
-        {"kv_ns_ids": [0, 2**32 - 1]},
-        {"kv_ns_ids": [1]},
-        {"kv_ns_ids": ["bad"]},
-        {"kv_ns_ids": [1, "bad"]},
-        # A parser that stops at the bad entry would leave a valid FAWA mapping.
-        {"kv_ns_ids": {"*_fawa_wa": "4294967295", "*_fawa_fa": "0", "*_csa": 102}},
-        {"kv_ns_ids": {"*_fawa_wa": "4294967295", 1: "0"}},
-        {"kv_ns_ids": None},
-        {"kv_ns_ids": {"*_fa": "one", "*_wa": "one"}},
-        {"asu_wait_timeout_ms": 0},
-        {"asu_ids": [-1]},
-    ):
-        first = stack(cfg_f)
-        reject(lambda: stack(cfg_w | patch))
-        assert_fresh(cfg_w)
-        assert first.lookup(key).tolist() == [True]
-    first = stack(cfg_f)
-    changed = cfg_w["kv_ns_ids"] | {"*_fawa_fa": "new"}
-    assert_fresh(dict(cfg_w, kv_ns_ids=changed))
-    first = stack(cfg_f)
-    independent = stack(dict(cfg_w, asu_shared_client=False))
-    assert_fresh(cfg_w)
-    assert independent.lookup(key).tolist() == [True]
-    independent_key = [b"y" * 16]
-    assert independent.lookup(independent_key).tolist() == [False]
-    b[2048:2560] = 85
-    independent.wait(
-        independent.dump_data(independent_key, [0], [[b.ctypes.data + 2048]])
-    )
-    assert independent.lookup(independent_key).tolist() == [True]
-    # No prefix isolation: a different rule in the same map can join on this thread.
-    first = stack(dict(cfg_f, unique_id="A_fawa_fa"))
-    partner = stack(
-        dict(
-            alternate(cfg_w),
-            unique_id="B_fawa_wa",
-            kv_ns_ids=dict(reversed(cfg_w["kv_ns_ids"].items())),
-            asu_client_id="other",
-            asu_wait_timeout_ms=1500,
-            asu_ids=[2],
+    for ids in ({"wa": "4294967295", "csa": 102}, {"wa": "4294967295", 1: "0"}, None):
+        reject(
+            lambda: stack(dict(cfg_w, kv_ns_ids=ids)),
+            "Unsupported config value type for key(kv_ns_ids)",
         )
-    )
-    assert first.lookup(key).tolist() == partner.lookup(key).tolist() == [True]
-    assert partner.lookup(independent_key).tolist() == [True]
-    b[2048:2560] = 0
-    partner.wait(partner.load_data(independent_key, [0], [[b.ctypes.data + 2048]]))
-    assert np.all(b[2048:2560] == 85)
-    print("PASS T3 validation, reordered mapping, cross-prefix reuse, unshared writes")
+    for ids in (
+        {},
+        {"WA": "one"},
+        {"*": "one"},
+        {"*_wa": "one"},
+        {"engine_fawa_wa": "one"},
+        {"wa": ""},
+        "",
+        [0, 2**32 - 1],
+        [1],
+        ["bad"],
+        [1, "bad"],
+    ):
+        reject(lambda: stack(dict(cfg_w, kv_ns_ids=ids)))
+    for uid in ("wa", "engine_", "", "engine_fawa_wa_extra"):
+        reject(lambda: stack(dict(cfg_w, unique_id=uid)), "kv_ns_ids")
+    for patch in ({"asu_wait_timeout_ms": 0}, {"asu_ids": [-1]}):
+        reject(lambda: stack(cfg_w | patch))
+        assert_shared(cfg_w)
+    for ids in ({"wa": "0", "fa": "0"}, {"wa": "0", "unused": ""}, "0"):
+        partner = stack(dict(alternate(cfg_w), unique_id="other_wa", kv_ns_ids=ids))
+        b[2048:2560] = 0
+        partner.wait(partner.load_data(key, [0], [[b.ctypes.data + 2048]]))
+        assert np.all(b[2048:2560] == 17)
+    print("PASS T3 validation, duplicate names, ignored unused values and scalar reuse")
 
     for name, wa_range, peer_only in (
         ("same", (0, 4096), (None, None)),
@@ -469,8 +371,7 @@ def validate(env, directory, baseline):
         ("partial", (2048, 6144), (4096, 0)),
         ("expanded", (0, 8192), (4096, None)),
     ):
-        backend = directory / f"ranges-{name}"
-        backend.mkdir()
+        range_key = [name.encode().ljust(16, b"_")]
         local = np.zeros(8192 + 512, dtype=np.uint8)
         base = local.ctypes.data
         ranges = ((0, 4096), wa_range)
@@ -478,7 +379,6 @@ def validate(env, directory, baseline):
             stack(
                 config
                 | {
-                    "asu_fake_backend_path": str(backend),
                     "gpu_kv_buffer_addrs": [base + start],
                     "gpu_kv_buffer_sizes": [end - start],
                 }
@@ -488,17 +388,17 @@ def validate(env, directory, baseline):
         for store, (start, end), other_offset, value in zip(
             stores, ranges, peer_only, (17, 34)
         ):
-            assert store.lookup(key).tolist() == [False]
+            assert store.lookup(range_key).tolist() == [False]
             local[start : start + 512] = value
-            store.wait(store.dump_data(key, [0], [[base + start]]))
-            assert store.lookup(key).tolist() == [True]
+            store.wait(store.dump_data(range_key, [0], [[base + start]]))
+            assert store.lookup(range_key).tolist() == [True]
             local[end - 512 : end] = 0
-            store.wait(store.load_data(key, [0], [[base + end - 512]]))
+            store.wait(store.load_data(range_key, [0], [[base + end - 512]]))
             assert np.all(local[end - 512 : end] == value)
             for offset in (end - 511, other_offset):
                 if offset is not None:
-                    reject(lambda: store.load_data(key, [0], [[base + offset]]))
-                    reject(lambda: store.dump_data(key, [0], [[base + offset]]))
+                    reject(lambda: store.load_data(range_key, [0], [[base + offset]]))
+                    reject(lambda: store.dump_data(range_key, [0], [[base + offset]]))
         print(
             f"PASS T4a {name} FA={ranges[0]} WA={ranges[1]}, round trips at bounds, "
             f"one-byte overruns rejected, peer-only rejection offsets={peer_only}"
@@ -514,11 +414,13 @@ def validate(env, directory, baseline):
 
     reject(lambda: worker(before_bad_wa=submit_fa), "invalid GPU KV cache range")
     ((first, task),) = submitted
-    assert_fresh(cfg_w)
+    assert_shared(cfg_w)
     first.check(task)
     first.wait(task)
     assert np.all(a[2048:2560] == 17)
-    print("PASS T4a Worker WA config failure propagated, candidate consumed, FA task drained")
+    print(
+        "PASS T4a Worker WA config failure propagated, client still usable, FA task drained"
+    )
 
     # Use a real invalid WA address to fail the second submit after FA was accepted.
     w = worker()
@@ -555,36 +457,51 @@ def validate(env, directory, baseline):
     assert np.all(a[1024:1536] == 17)
     print("PASS T4b failed WA submit, real FA Wait count=1, request reported failed")
 
-    both_ready = Barrier(2, timeout=10)
+    return sf.config, sw.config
 
-    def pair(engine):
-        fa_config, wa_config = (
-            (cfg_f, alternate(cfg_w)) if engine == "A" else (alternate(cfg_f), cfg_w)
-        )
-        f = stack(dict(fa_config, unique_id=f"{engine}_fawa_fa"))
-        both_ready.wait()
-        w = stack(dict(wa_config, unique_id=f"{engine}_fawa_wa"))
-        return f.lookup(key).tolist(), w.lookup(key).tolist()
 
+def validate_concurrency(stack, directory, configs):
+    key = [b"x" * 16]
+    empty = directory / "empty"
+    # All previous Stores are gone. The first new Store can select a new backend.
+    fresh = stack(dict(configs[0], asu_fake_backend_path=str(empty)))
+    assert fresh.lookup(key).tolist() == [False]
+    del fresh
+    gc.collect()
+    ready = Barrier(2, timeout=10)
+
+    def create(config):
+        ready.wait()
+        store = stack(config)
+        ready.wait()
+        return store.lookup(key).tolist()
+
+    # Either backend may win the race. Both namespaces must use the winner.
+    fa, wa = configs
     with ThreadPoolExecutor(max_workers=2) as pool:
-        assert list(pool.map(pair, ("A", "B"))) == [
-            ([True], [True]),
-            ([False], [False]),
-        ]
-    print("PASS T5 two interleaved threads, each WA paired with its own FA")
-
-    validate_namespace_map(stack, directory, key)
+        hits = list(pool.map(create, (fa, dict(wa, asu_fake_backend_path=str(empty)))))
+    assert hits in ([[True], [True]], [[False], [False]])
+    print("PASS T5 last release, concurrent first Stores share one client")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for opt in ("repo", "extension", "plugin"):
         parser.add_argument("--" + opt, type=Path, required=True)
-    parser.add_argument("--baseline", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="fawa-native-") as tmp:
         env = load_worker(
             args.repo.resolve(), args.extension.resolve(), args.plugin.resolve()
         )
-        validate(env, Path(tmp), args.baseline)
+
+        def stack(config):
+            return env.UcmConnectorFactoryV1.create_connector(
+                "UcmPipelineStore", config
+            )
+
+        directory = Path(tmp)
+        configs = validate(env, directory, stack)
         gc.collect()
+        validate_concurrency(stack, directory, configs)
+        gc.collect()
+        validate_namespace_map(stack, directory, [b"x" * 16])
