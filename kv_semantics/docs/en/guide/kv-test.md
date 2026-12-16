@@ -261,7 +261,9 @@ standalone file keys. Compatibility aliases are omitted.
 
 `inference.engine` selects how `CacheKey::FromString` inputs are normalized
 before routing. `CacheKey::FromBytes` preserves the eight encoded bytes and
-uses `IoOptions::kvns` as its namespace without engine-specific parsing.
+uses XXH32 over the complete nonempty `IoOptions::kvns` string, including
+numeric strings, without engine-specific parsing. An empty `IoOptions::kvns`
+uses the first transport's `transport.kv_ns_id`, or 0 if that setting is absent.
 
 - `generic` hashes the complete string key and uses the supplied namespace.
 - `vllm_ascend` extracts named `@group:<id>` and `@pp_rank:<id>` fields. For
@@ -280,9 +282,11 @@ use XXH32 to produce GNSIDs. Both hashes use seed 5381. Load/Store offsets
 are passed through unchanged; layer-slot configuration is no longer used.
 
 Normalized keys carry a per-item global namespace ID (GNSID) as internal
-metadata; public `CacheKey` and `KVBuffer` types remain independent of this
-representation. The protocol-local namespace ID is configured through
-`transport.kv_ns_id`.
+metadata, outside the public `CacheKey` and `KVBuffer` types. The resolved
+GNSID is written to the SQE's `kv_ns_id` field.
+
+Before upgrading, plan to migrate or rebuild cached entries whose GNSID changes.
+Check for collisions among hashed namespaces and with configured namespace IDs.
 
 When `view.config_path` is set, the loaded view is the ASU membership used by
 `KvClient`. Every ASU id in that view must have a matching `transport.asu_ids`
@@ -298,7 +302,7 @@ mean a consumer exists. The following fields have explicit consumers.
 
 | Field | Actual meaning |
 | --- | --- |
-| `transport.kv_ns_id` | KV namespace encoded in SQEs; does not select a separate Client Router. |
+| `transport.kv_ns_id` | The first transport provides the fallback namespace ID for binary keys with empty `IoOptions::kvns`. SQEs carry the resolved namespace ID. |
 | `transport.dtype` | Store SQE data-type field (3 bits); must match the server protocol. |
 | `transport.dspec` | Store SQE data-specification field (5 bits); must match the server protocol. |
 | `transport.lr` | SQE LR flag for Load/Store, passed through without a Client-level policy. |
@@ -464,12 +468,10 @@ If `fake_backend.path` is empty, fake backend uses:
 ./kv-test-fake-backend-store
 ```
 
-During this temporary integration stage, fake backend maps each
-`TransportConfig.nodeId` into `TransportConfig.attrs["kv_ns_id"]` before
-`Transport::Init`. The packed SQE carries `kv_ns_id`, so the mock backend can
-recover a per-ASU namespace from the send buffer without changing the Transport
-`Send` interface. This is a kv-test-only temporary semantic mapping, not a
-long-term protocol statement that KVNS_ID is ASU ID.
+For the FAKE provider, kv-test copies each `TransportConfig.nodeId` into
+`TransportConfig.attrs["kv_ns_id"]`. Its binary keys use empty `IoOptions::kvns`,
+so the first configured transport supplies the namespace ID. The fake backend
+reads that ID from the packed SQE.
 
 The fake backend copies and queues each SQE before `Send` returns. Dedicated IO
 workers process queued requests in parallel and publish the CQE/flag buffer when

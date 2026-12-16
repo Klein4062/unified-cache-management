@@ -16,6 +16,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from textwrap import dedent
 from threading import Barrier
 from types import ModuleType
 from types import SimpleNamespace as NS
@@ -134,6 +135,99 @@ def reject(fn, message=None):
     raise AssertionError("operation unexpectedly succeeded")
 
 
+def validate_explicit_members(stack, directory, key):
+    from ucm.utils import Config
+
+    config_path = directory / "explicit-members.yaml"
+
+    def load_config(members, ids="[100, 101, 102]"):
+        config_path.write_text(
+            dedent(
+                f"""\
+                ucm_connectors:
+                  - ucm_connector_name: UcmPipelineStore
+                    ucm_connector_config:
+                      store_pipeline: ASU
+                      asu_shared_client: true
+                      asu_shared_members: {members}
+                      kv_ns_ids: {ids}
+                      asu_ids: [1]
+                      asu_trans_provider_backend: fake
+                      store_health: {{enabled: false}}
+                      enable_metrics: false
+                      tensor_layout: hma
+                      tensor_size_list: [512]
+                      shard_size: 4096
+                      block_size: 4096
+                """
+            ),
+            encoding="utf-8",
+        )
+        return Config.load_ucm_config_from_yaml(str(config_path))["ucm_connectors"][0][
+            "ucm_connector_config"
+        ]
+
+    config = load_config("[fa, wa, csa]")
+    # Physical NSIDs from xxHash32 of the decimal text with seed 5381.
+    expected = {"fa": (3487791290, 17), "wa": (1384650386, 34), "csa": (2006585211, 51)}
+    buffers = {member: np.zeros(4096, dtype=np.uint8) for member in expected}
+    backend, fresh_backend = directory / "explicit", directory / "explicit-fresh"
+    backend.mkdir()
+    fresh_backend.mkdir()
+
+    # Emulate a connector that creates three Stores with the same YAML config.
+    def create_member(member, group, path, store_config=config):
+        buf = buffers[member]
+        return stack(
+            dict(
+                store_config,
+                unique_id=f"{group}_{member}",
+                asu_fake_backend_path=str(path),
+                device_id=0,
+                gpu_kv_buffer_addrs=[buf.ctypes.data],
+                gpu_kv_buffer_sizes=[buf.nbytes],
+            )
+        )
+
+    write_order = ("fa", "csa", "wa")
+    writers = [
+        create_member(member, "explicit_writer", backend) for member in write_order
+    ]
+    for member, store in zip(write_order, writers):
+        namespace, value = expected[member]
+        buf = buffers[member]
+        assert store.lookup(key).tolist() == [False]
+        buf[:512] = value
+        store.wait(store.dump_data(key, [0], [[buf.ctypes.data]]))
+        assert len(list((backend / f"asu-{namespace}").glob("*.bin"))) == 1
+
+    readers = [create_member(member, "explicit_reader", backend) for member in expected]
+    for member, store in zip(expected, readers):
+        buf = buffers[member]
+        buf[:512] = 0
+        assert store.lookup(key).tolist() == [True]
+        store.wait(store.load_data(key, [0], [[buf.ctypes.data]]))
+        assert np.all(buf[:512] == expected[member][1])
+
+    # Replace the same group's client while its existing readers are still alive.
+    fresh = [
+        create_member(member, "explicit_reader", fresh_backend) for member in ("fa", "csa")
+    ]
+    assert all(store.lookup(key).tolist() == [False] for store in fresh)
+    assert all(store.lookup(key).tolist() == [True] for store in readers)
+
+    for invalid in ("[]", "[1, 2]"):
+        # These IDs and suffix would otherwise permit legacy FA creation.
+        malformed = load_config(invalid, "[100, 101]")
+        reject(
+            lambda: create_member("fa", "explicit_invalid_fawa", backend, malformed),
+            "asu_shared_members",
+        )
+    print(
+        "PASS T6 YAML FA/WA/CSA mapping, reordered joins, same-group replacement and invalid lists"
+    )
+
+
 def validate(env, directory, baseline):
     key = [b"x" * 16]
     a, b = [np.zeros(8192, dtype=np.uint8) for _ in range(2)]
@@ -212,7 +306,9 @@ def validate(env, directory, baseline):
             store.wait(store.load_data(key, [0], [[buf.ctypes.data + 1024]]))
             assert np.all(buf[1024:1536] == value)
         backend = Path(fa.config["asu_fake_backend_path"])
-        for ns in (0, 2**32 - 1):
+        # Shared mode hashes the decimal texts "0" and "4294967295" with seed 5381.
+        physical_nsids = (1491261040, 4173614456) if shared else (0, 2**32 - 1)
+        for ns in physical_nsids:
             assert len(list((backend / f"asu-{ns}").glob("*.bin"))) == 1
         print(
             f"PASS T1 shared={shared}, NSIDs 0/4294967295, same key bytes, payloads {buffers[0][2]}/{buffers[1][2]}"
@@ -304,13 +400,21 @@ def validate(env, directory, baseline):
     first = stack(cfg_f)
     independent = stack(dict(cfg_w, asu_shared_client=False))
     reject(lambda: stack(cfg_w), "preceding FA")
-    assert independent.lookup(key).tolist() == [True]
+    assert independent.lookup(key).tolist() == [False]
+    independent_key = [b"y" * 16]
+    assert independent.lookup(independent_key).tolist() == [False]
+    b[2048:2560] = 85
+    independent.wait(
+        independent.dump_data(independent_key, [0], [[b.ctypes.data + 2048]])
+    )
+    assert independent.lookup(independent_key).tolist() == [True]
     first = stack(cfg_f)
     partner = stack(
         dict(cfg_w, asu_client_id="other", asu_wait_timeout_ms=1500, asu_ids=[2])
     )
     assert first.lookup(key).tolist() == partner.lookup(key).tolist() == [True]
-    print("PASS T3 config and pairing, converted IDs, FA settings reused, no fallback")
+    assert partner.lookup(independent_key).tolist() == [False]
+    print("PASS T3 config, pairing, converted IDs, FA settings reused, mode isolation")
 
     for name, wa_range, peer_only in (
         ("same", (0, 4096), (None, None)),
@@ -415,6 +519,8 @@ def validate(env, directory, baseline):
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert list(pool.map(pair, ("A", "B"))) == [([True], [True])] * 2
     print("PASS T5 two interleaved threads, each WA paired with its own FA")
+
+    validate_explicit_members(stack, directory, key)
 
 
 if __name__ == "__main__":

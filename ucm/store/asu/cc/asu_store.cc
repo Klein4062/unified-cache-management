@@ -36,6 +36,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include "kv_client.h"
 #include "kv_metrics/ucm_metrics_backend.h"
@@ -187,18 +188,48 @@ bool HasRole(std::string_view uniqueId, std::string_view suffix)
            uniqueId.substr(uniqueId.size() - suffix.size()) == suffix;
 }
 
+Status ReadSharedMembers(const Detail::Dictionary& inConfig, const std::vector<std::uint32_t>& nsIds,
+                         std::vector<std::string>& members)
+{
+    const std::string key = "asu_shared_members";
+    if (!inConfig.Contains(key)) { return Status::OK(); }
+    try {
+        inConfig.Get(key, members);
+    } catch (const std::bad_any_cast&) {
+        return Status::InvalidParam("asu_shared_members must be a list of strings");
+    }
+    if (members.empty()) { return Status::InvalidParam("asu_shared_members is empty"); }
+
+    std::unordered_set<std::string_view> names;
+    for (const auto& member : members) {
+        if (member.empty() || member.find('_') != std::string::npos || !names.insert(member).second) {
+            return Status::InvalidParam(
+                "asu_shared_members requires unique nonempty names without underscores");
+        }
+    }
+    const std::unordered_set<std::uint32_t> uniqueNsIds(nsIds.begin(), nsIds.end());
+    if (nsIds.size() != members.size() || uniqueNsIds.size() != nsIds.size()) {
+        return Status::InvalidParam(
+            "kv_ns_ids must contain one distinct value per asu_shared_members entry");
+    }
+    return Status::OK();
+}
+
 struct SharedClientCandidate {
     std::string groupId;
     std::weak_ptr<kv::KvClient> client;
-    std::vector<std::string> members;
+    std::vector<std::string> joinedMembers;
+    std::vector<std::string> configuredMembers;
+    std::vector<std::uint32_t> configuredNsIds;
 
     std::shared_ptr<kv::KvClient> Join(std::string_view group, std::string_view member)
     {
-        if (groupId != group || std::find(members.begin(), members.end(), member) != members.end()) {
+        if (groupId != group ||
+            std::find(joinedMembers.begin(), joinedMembers.end(), member) != joinedMembers.end()) {
             return {};
         }
         auto existing = client.lock();
-        if (existing) { members.emplace_back(member); }
+        if (existing) { joinedMembers.emplace_back(member); }
         return existing;
     }
 };
@@ -323,9 +354,10 @@ public:
 
         tensorLayout_ = ParseTensorLayout(config.tensorLayout);
         config_ = std::move(config);
+        kvns_.clear();
         bool createClient = true;
         if (config_.sharedClient) {
-            status = PrepareFawaShared(candidate, createClient);
+            status = PrepareShared(inConfig, candidate, createClient);
             if (status.Failure()) { return status; }
         }
 
@@ -335,12 +367,7 @@ public:
             auto asuStatus = config_.configPath.empty()
                                  ? kv::Status::OK()
                                  : kv::KvClientConfig::LoadFromFile(config_.configPath, asuConfig);
-            if (asuStatus.ok()) {
-                if (config_.sharedClient) {
-                    asuConfig.attrs["key_resolver.binary_numeric_namespace"] = "true";
-                }
-                asuStatus = client->Init(asuConfig);
-            }
+            if (asuStatus.ok()) { asuStatus = client->Init(asuConfig); }
             if (!asuStatus.ok()) {
                 UC_ERROR("Failed to init ASU client: {}.", asuStatus.message);
                 return ConvertStatus(asuStatus);
@@ -468,32 +495,66 @@ public:
     }
 
 private:
-    Status PrepareFawaShared(SharedClientCandidate& candidate, bool& createClient)
+    Status PrepareShared(const Detail::Dictionary& inConfig, SharedClientCandidate& candidate,
+                         bool& createClient)
     {
         const std::string_view uniqueId = config_.uniqueId;
-        createClient = HasRole(uniqueId, "_fawa_fa");
-        if (!createClient && !HasRole(uniqueId, "_fawa_wa")) {
-            return Status::InvalidParam("asu_shared_client requires a _fawa_fa or _fawa_wa suffix");
-        }
-        if (config_.kvNsIds.size() != 2 || config_.kvNsIds[0] == config_.kvNsIds[1]) {
-            return Status::InvalidParam("kv_ns_ids must contain exactly 2 distinct values");
-        }
-
         const auto separator = uniqueId.rfind('_');
-        const auto groupId = uniqueId.substr(0, separator);
-        const auto memberId = uniqueId.substr(separator + 1);
-        kvns_ = std::to_string(config_.kvNsIds[createClient ? 0 : 1]);
-        if (createClient) {
-            candidate = {std::string{groupId}, {}, {std::string{memberId}}};
-        } else {
-            client_ = candidate.Join(groupId, memberId);
-            if (!client_) {
+        const auto& nsIds = config_.kvNsIds;
+        std::vector<std::string> members;
+        auto status = ReadSharedMembers(inConfig, nsIds, members);
+        if (status.Failure()) { return status; }
+
+        const bool explicitMembers = !members.empty();
+        std::size_t memberIndex;
+        if (explicitMembers) {
+            if (separator == std::string_view::npos || separator == 0) {
                 return Status::InvalidParam(
-                    "shared ASU WA Store requires a preceding FA Store on the same thread and "
-                    "in the same group, with no previous WA Store in the group");
+                    "unique_id must be <group>_<member> for asu_shared_members");
+            }
+            const auto member =
+                std::find(members.begin(), members.end(), uniqueId.substr(separator + 1));
+            if (member == members.end()) {
+                return Status::InvalidParam("unique_id member must be listed in asu_shared_members");
+            }
+            memberIndex = static_cast<std::size_t>(member - members.begin());
+        } else {
+            if (HasRole(uniqueId, "_fawa_fa")) {
+                memberIndex = 0;
+            } else if (HasRole(uniqueId, "_fawa_wa")) {
+                memberIndex = 1;
+            } else {
+                return Status::InvalidParam(
+                    "asu_shared_client requires a _fawa_fa or _fawa_wa suffix");
+            }
+            if (nsIds.size() != 2 || nsIds[0] == nsIds[1]) {
+                return Status::InvalidParam("kv_ns_ids must contain exactly 2 distinct values");
             }
         }
-        return Status::OK();
+
+        const auto groupId = uniqueId.substr(0, separator);
+        const auto memberId = uniqueId.substr(separator + 1);
+        kvns_ = std::to_string(nsIds[memberIndex]);
+        createClient = memberIndex == 0;
+        if (createClient) {
+            candidate = {std::string{groupId}, {}, {std::string{memberId}}, std::move(members), {}};
+            if (explicitMembers) { candidate.configuredNsIds = nsIds; }
+            return Status::OK();
+        }
+
+        const bool sameMapping = candidate.configuredMembers == members &&
+                                 (!explicitMembers || candidate.configuredNsIds == nsIds);
+        client_ = sameMapping ? candidate.Join(groupId, memberId) : nullptr;
+        if (client_) { return Status::OK(); }
+
+        if (explicitMembers) {
+            return Status::InvalidParam(
+                "shared ASU Store requires the first member on the same thread and in the same "
+                "group, matching asu_shared_members and kv_ns_ids, with no duplicate member");
+        }
+        return Status::InvalidParam(
+            "shared ASU WA Store requires a preceding FA Store on the same thread and "
+            "in the same group, with no previous WA Store in the group");
     }
 
     Status RegisterKVCaches(const KVCacheRegistration* registrations, std::size_t count)

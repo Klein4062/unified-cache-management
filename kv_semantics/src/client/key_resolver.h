@@ -55,8 +55,8 @@ public:
     {
     }
     virtual ~KeyResolver() = default;
-    Status Resolve(const CacheKey& input, std::string_view baseKvns, ResolvedCacheKey& result,
-                   std::optional<std::uint32_t> binaryNamespaceId = std::nullopt) const;
+    Status Resolve(const CacheKey& input, std::string_view baseKvns,
+                   ResolvedCacheKey& result) const;
 
 protected:
     struct ParsedKey {
@@ -73,22 +73,5 @@ private:
 
 std::unique_ptr<KeyResolver> CreateDefaultKeyResolver(const KeyResolutionConfig& config,
                                                       std::uint32_t configuredNamespaceId);
-
-class RequestKeyResolver {
-public:
-    RequestKeyResolver(const KeyResolver& resolver, std::string_view kvns,
-                       bool numericBinaryNamespace)
-        : resolver_(resolver), kvns_(kvns), numericBinaryNamespace_(numericBinaryNamespace)
-    {
-    }
-
-    Status Resolve(const CacheKey& input, ResolvedCacheKey& result);
-
-private:
-    const KeyResolver& resolver_;
-    const std::string_view kvns_;
-    bool numericBinaryNamespace_;
-    std::optional<std::uint32_t> binaryNamespaceId_;
-};
 
 }  // namespace kv

@@ -19,12 +19,23 @@ ucm_connectors:
       asu_trans_provider_backend: "aiv"
       # 0 creates one provider per transport; 1 shares one provider within this client process.
       asu_shared_provider: 0
-      # Share one ASU client between FA and WA.
-      # Requires two distinct kv_ns_ids in [FA, WA] order.
+      # With sharing enabled, the default uses _fawa_fa and _fawa_wa suffixes
+      # and two distinct kv_ns_ids in FA, WA order.
+      # Explicit members map to distinct kv_ns_ids in list order. Use nonempty,
+      # unique, case-sensitive names without underscores. Each unique_id has
+      # the form <group>_<member>, with a nonempty group.
+      # Set up members consecutively on one thread, starting with the client creator
+      # at the head of the list. The Connector must already provide these Stores.
       asu_shared_client: false
+      # For a Connector providing fa, wa, and csa, enable sharing and replace kv_ns_ids below.
+      # asu_shared_members: [fa, wa, csa]
+      # kv_ns_ids: [100, 101, 102]
 
-      # Non-FAWA models use one ASU namespace. For DeepSeek V4 / FAWA,
-      # replace this with: kv_ns_ids: [100, 101]  # [FA, WA]
+      # For the default FAWA mapping, replace the value below with [100, 101].
+      # Sharing hashes the decimal text of each integer to a physical NSID.
+      # For [100, 101], the physical IDs are [3487791290, 1384650386].
+      # Check physical IDs for collisions before deployment. Mixed sharing settings
+      # can isolate peers. Changing the setting can make existing cache entries unreachable.
       kv_ns_ids: [100]
 
       # cpu ip where mock server runs

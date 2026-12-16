@@ -121,14 +121,6 @@ Status KvClientImpl::Init(const KvClientConfig& config)
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "at least one transport config is required");
     }
-    const auto numericNamespace = config.attrs.find("key_resolver.binary_numeric_namespace");
-    if (numericNamespace != config.attrs.end() && numericNamespace->second != "true" &&
-        numericNamespace->second != "false") {
-        return Status::Error(StatusCode::INVALID_ARGUMENT,
-                             "key_resolver.binary_numeric_namespace must be true or false");
-    }
-    numericBinaryNamespace_ =
-        numericNamespace != config.attrs.end() && numericNamespace->second == "true";
     const auto namespaceAttr = config.transportConfigs.front().attrs.find("kv_ns_id");
     const auto configuredNamespaceId = namespaceAttr == config.transportConfigs.front().attrs.end()
                                            ? 0U
@@ -446,10 +438,9 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<KVBuffer>& 
     ctx->prerequisite = options.prerequisite;
     ctx->viewSnapshot = snapshot;
     ctx->entries.reserve(entries.size());
-    RequestKeyResolver resolver(*keyResolver_, options.kvns, numericBinaryNamespace_);
     for (const auto& entry : entries) {
         ResolvedKVBuffer resolvedKVBuffer;
-        auto status = resolver.Resolve(entry.key, resolvedKVBuffer.key);
+        auto status = keyResolver_->Resolve(entry.key, options.kvns, resolvedKVBuffer.key);
         if (!status.ok()) {
             taskId = kInvalidTaskId;
             return status;
@@ -522,10 +513,9 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<CacheKey>& 
     ctx->viewSnapshot = snapshot;
     ctx->prerequisite = options.prerequisite;
     ctx->keys.reserve(keys.size());
-    RequestKeyResolver resolver(*keyResolver_, options.kvns, numericBinaryNamespace_);
     for (const auto& key : keys) {
         ResolvedCacheKey resolvedKey;
-        auto status = resolver.Resolve(key, resolvedKey);
+        auto status = keyResolver_->Resolve(key, options.kvns, resolvedKey);
         if (!status.ok()) {
             taskId = kInvalidTaskId;
             return status;

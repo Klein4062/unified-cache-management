@@ -27,9 +27,21 @@ ucm_connectors:
         - "eid:00112233445566778899aabbccddee00"
       # Do not set device_id here; each TP worker uses its current ACL logical device.
       asu_shared_provider: 0
-      # Share one ASU client between FA and WA.
-      # Requires two distinct kv_ns_ids in [FA, WA] order.
+      # With sharing enabled, the default uses _fawa_fa and _fawa_wa suffixes
+      # and two distinct kv_ns_ids in FA, WA order.
+      # Explicit members map to distinct kv_ns_ids in list order. Use nonempty,
+      # unique, case-sensitive names without underscores. Each unique_id has
+      # the form <group>_<member>, with a nonempty group.
+      # Set up members consecutively on one thread, starting with the client creator
+      # at the head of the list. The Connector must already provide these Stores.
       asu_shared_client: false
+      # For a Connector providing fa, wa, and csa, enable sharing and replace kv_ns_ids below.
+      # asu_shared_members: [fa, wa, csa]
+      # kv_ns_ids: [100, 101, 102]
+      # Sharing hashes the decimal text of each integer to a physical NSID.
+      # For [100, 101], the physical IDs are [3487791290, 1384650386].
+      # Check physical IDs for collisions before deployment. Mixed sharing settings
+      # can isolate peers. Changing the setting can make existing cache entries unreachable.
       kv_ns_ids: [1]
       asu_sc: false
 

@@ -2378,6 +2378,7 @@ std::uint32_t BaseNamespaceGnsid(std::string_view kvns)
 
 TEST(KvClientImplTest, StringKeysUseXxh64WithAsuSeedAndLittleEndianEncoding)
 {
+    EXPECT_EQ(BaseNamespaceGnsid(""), 0xa3316a09U);
     auto resolver = CreateDefaultKeyResolver({}, 0);
     ResolvedCacheKey result;
     for (const auto& [text, hex] : std::vector<std::pair<std::string, std::string>>{
@@ -2389,22 +2390,6 @@ TEST(KvClientImplTest, StringKeysUseXxh64WithAsuSeedAndLittleEndianEncoding)
         EXPECT_EQ(CacheKeyToHex(CacheKey::FromBytes(result.keyBytes)), hex);
         EXPECT_EQ(result.gnsid, BaseNamespaceGnsid("tenant"));
     }
-}
-
-TEST(KvClientImplTest, BinaryKeysPreserveBytesAndUseTheConfiguredNamespace)
-{
-    const BinaryKey bytes{std::byte{1}, std::byte{2}, std::byte{3}};
-    for (auto engine :
-         {InferenceEngine::GENERIC, InferenceEngine::VLLM_ASCEND, InferenceEngine::SGLANG}) {
-        auto resolver = CreateDefaultKeyResolver({engine}, 6);
-        for (const auto* kvns : {"", "tenant"}) {
-            ResolvedCacheKey result;
-            ASSERT_TRUE(resolver->Resolve(CacheKey::FromBytes(bytes), kvns, result).ok());
-            EXPECT_EQ(result.keyBytes, bytes);
-            EXPECT_EQ(result.gnsid, 6U);
-        }
-    }
-    EXPECT_EQ(BaseNamespaceGnsid(""), 0xa3316a09U);
 }
 
 TEST(KvClientImplTest, VllmNamespaceUsesOnlyPresentGroupAndPpFields)
@@ -2506,60 +2491,6 @@ TEST(KvClientImplTest, BinaryRequestsUseTheNamespaceFromTransportConfig)
     EXPECT_EQ(state->submittedNamespaceGroups[0].first, 6U);
 }
 
-TEST(KvClientImplTest, NumericBinaryNamespaceRequiresAnExplicitBooleanAttribute)
-{
-    auto client = CreateKvClient(MakeFactory(std::make_shared<TestState>()));
-    auto config = MakeConfig({10});
-    for (const auto* invalid : {"1", "0", "", "True"}) {
-        config.attrs["key_resolver.binary_numeric_namespace"] = invalid;
-        EXPECT_EQ(client->Init(config).code, StatusCode::INVALID_ARGUMENT) << invalid;
-    }
-    config.attrs["key_resolver.binary_numeric_namespace"] = "false";
-    ASSERT_TRUE(client->Init(config).ok());
-    TaskId task = kInvalidTaskId;
-    EXPECT_TRUE(client->QueryAsync({MakeCacheKey("key")}, task, IoOptions{"tenant", {}}).ok());
-    TaskResult result;
-    EXPECT_TRUE(client->Wait(task, 100, result).ok());
-}
-
-TEST(KvClientImplTest, NumericBinaryNamespaceIsUsedByBothSubmitPaths)
-{
-    auto state = std::make_shared<TestState>();
-    auto client = CreateKvClient(MakeFactory(state));
-    auto config = MakeConfig({10});
-    config.transportConfigs.front().attrs["kv_ns_id"] = "6";
-    config.attrs["key_resolver.binary_numeric_namespace"] = "true";
-    ASSERT_TRUE(client->Init(config).ok());
-
-    const auto key = MakeCacheKey("key");
-    const std::vector<KVBuffer> entries{
-        {key, {}, 17}
-    };
-    for (const auto& [text, gnSid] : {
-             std::pair{"0",          0U        },
-             std::pair{"4294967295", UINT32_MAX}
-    }) {
-        const IoOptions options{text, {}};
-        TaskId task = kInvalidTaskId;
-        TaskResult result;
-        ASSERT_TRUE(client->StoreAsync(entries, task, options).ok());
-        ASSERT_TRUE(client->Wait(task, 100, result).ok());
-        EXPECT_EQ(state->submittedNamespaceGroups.back().first, gnSid);
-        ASSERT_TRUE(client->QueryAsync({key}, task, options).ok());
-        ASSERT_TRUE(client->Wait(task, 100, result).ok());
-        EXPECT_EQ(state->submittedNamespaceGroups.back().first, gnSid);
-        ASSERT_EQ(state->submittedResolvedKeys.size(), 1U);
-        EXPECT_EQ(state->submittedResolvedKeys.front().keyBytes, *key.TryGetBinaryKey());
-    }
-    const IoOptions invalid{"4294967296", {}};
-    TaskId task = kInvalidTaskId;
-    const auto submissions = state->submittedNamespaceGroups.size();
-    EXPECT_EQ(client->StoreAsync(entries, task, invalid).code, StatusCode::INVALID_ARGUMENT);
-    EXPECT_EQ(client->QueryAsync({key}, task, invalid).code, StatusCode::INVALID_ARGUMENT);
-    EXPECT_EQ(task, kInvalidTaskId);
-    EXPECT_EQ(state->submittedNamespaceGroups.size(), submissions);
-}
-
 TEST(KvClientImplTest, BlockingPrerequisiteCanDelayAnotherNamespacePastItsWaitTimeout)
 {
     const auto key = MakeCacheKey("shared-client-key");
@@ -2568,7 +2499,6 @@ TEST(KvClientImplTest, BlockingPrerequisiteCanDelayAnotherNamespacePastItsWaitTi
     };
     auto client = CreateKvClient(MakeFactory(std::make_shared<TestState>()));
     auto config = MakeConfig({10});
-    config.attrs["key_resolver.binary_numeric_namespace"] = "true";
     ASSERT_TRUE(client->Init(config).ok());
 
     const auto entered = std::make_shared<std::promise<void>>();
@@ -2609,23 +2539,23 @@ TEST(KvClientImplTest, EveryOperationUsesPerKeyNamespacesAndPreservesCallerOffse
     auto config = MakeConfig({10});
     config.keyResolution.engine = InferenceEngine::VLLM_ASCEND;
     config.transportConfigs.front().attrs["kv_ns_id"] = "6";
+    config.namespaceValueSizes["100"] = 4096;
     ASSERT_TRUE(client->Init(config).ok());
+
+    const auto binary = MakeCacheKey("k15");
     const std::vector<KVBuffer> entries{
         {CacheKey::FromString("model@group:0@pp_rank:0@hash@7"),  {}, 17},
         {CacheKey::FromString("model@group:1@pp_rank:0@hash@7"),  {}, 31},
-        {CacheKey::FromString("model@group:0@pp_rank:0@other@7"), {}, 47}
+        {CacheKey::FromString("model@group:0@pp_rank:0@other@7"), {}, 47},
+        {binary,                                                  {}, 59}
     };
-    const std::vector<CacheKey> keys{entries[0].key, entries[1].key, entries[2].key};
-    auto resolver = CreateDefaultKeyResolver(config.keyResolution, 6);
-    IoOptions options;
-    options.kvns = "tenant";
-    std::vector<ResolvedCacheKey> expected(keys.size());
-    for (std::size_t i = 0; i < keys.size(); ++i) {
-        ASSERT_TRUE(resolver->Resolve(keys[i], options.kvns, expected[i]).ok());
-    }
-    EXPECT_EQ(expected[0].keyBytes, expected[1].keyBytes);
-    EXPECT_NE(expected[0].gnsid, expected[1].gnsid);
+    const std::vector<CacheKey> keys{entries[0].key, entries[1].key, entries[2].key, binary};
+    const IoOptions options{"100", {}};
+    constexpr std::uint32_t binaryGnsid = 3487791290U;
+    const auto group0Gnsid = BaseNamespaceGnsid("100_group0_pp0");
+    const auto group1Gnsid = BaseNamespaceGnsid("100_group1_pp0");
     for (int op = 0; op < 4; ++op) {
+        SCOPED_TRACE(op);
         state->submittedNamespaceGroups.clear();
         TaskId task = kInvalidTaskId;
         auto status = op == 0   ? client->StoreAsync(entries, task, options)
@@ -2635,14 +2565,24 @@ TEST(KvClientImplTest, EveryOperationUsesPerKeyNamespacesAndPreservesCallerOffse
         ASSERT_TRUE(status.ok()) << status.message;
         TaskResult result;
         ASSERT_TRUE(client->Wait(task, 100, result).ok());
-        ASSERT_EQ(state->submittedNamespaceGroups.size(), 2U);
+        ASSERT_TRUE(result.status.ok());
+        ASSERT_EQ(state->submittedNamespaceGroups.size(), 3U);
         EXPECT_EQ(state->submittedNamespaceGroups[0],
-                  std::make_pair(expected[0].gnsid, std::vector<std::size_t>{0, 2}));
+                  std::make_pair(group0Gnsid, std::vector<std::size_t>{0, 2}));
         EXPECT_EQ(state->submittedNamespaceGroups[1],
-                  std::make_pair(expected[1].gnsid, std::vector<std::size_t>{1}));
+                  std::make_pair(group1Gnsid, std::vector<std::size_t>{1}));
+        EXPECT_EQ(state->submittedNamespaceGroups[2],
+                  std::make_pair(binaryGnsid, std::vector<std::size_t>{3}));
         ASSERT_EQ(state->submittedResolvedKeys.size(), 1U);
-        EXPECT_EQ(state->submittedResolvedKeys[0].keyBytes, expected[1].keyBytes);
-        if (op < 2) { EXPECT_EQ(state->submittedEntries[0].offset, entries[1].offset); }
+        EXPECT_EQ(state->submittedResolvedKeys[0].keyBytes, *binary.TryGetBinaryKey());
+        if (op < 2) { EXPECT_EQ(state->submittedEntries[0].offset, entries[3].offset); }
+        if (op == 2) {
+            ASSERT_TRUE(result.queryResult.has_value());
+            ASSERT_EQ(result.queryResult->exists.size(), keys.size());
+            ASSERT_EQ(result.queryResult->exists[3], 1U);
+            ASSERT_EQ(result.queryResult->valueSizes.size(), keys.size());
+            EXPECT_EQ(result.queryResult->valueSizes[3], 4096U);
+        }
         EXPECT_EQ(result.entryStatus.size(), keys.size());
     }
     EXPECT_EQ(entries[0].key, keys[0]);
