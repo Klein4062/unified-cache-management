@@ -152,6 +152,8 @@ Status KeyResolver::Resolve(const CacheKey& input, std::string_view baseKvns,
 {
     ResolvedCacheKey resolvedKey;
     if (const auto* bytes = input.TryGetBinaryKey()) {
+        // Preserve binary key bytes and hash the namespace text as given, including "0".
+        // Use the configured namespace ID only when the namespace is empty.
         resolvedKey.keyBytes = *bytes;
         resolvedKey.gnsid = baseKvns.empty() ? configuredNamespaceId_ : HashNamespace(baseKvns);
     } else {

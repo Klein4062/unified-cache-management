@@ -217,7 +217,6 @@ def validate_explicit_members(stack, directory, key):
     assert all(store.lookup(key).tolist() == [True] for store in readers)
 
     for invalid in ("[]", "[1, 2]"):
-        # These IDs and suffix would otherwise permit legacy FA creation.
         malformed = load_config(invalid, "[100, 101]")
         reject(
             lambda: create_member("fa", "explicit_invalid_fawa", backend, malformed),
@@ -243,6 +242,7 @@ def validate(env, directory, baseline):
                 "ucm_connector_config": {
                     "store_pipeline": "ASU",
                     "asu_shared_client": shared,
+                    **({"asu_shared_members": ["fa", "wa"]} if shared else {}),
                     "kv_ns_ids": [0, 2**32 - 1],
                     "asu_ids": [1],
                     "asu_ips": ["fake_backend"],
@@ -319,19 +319,19 @@ def validate(env, directory, baseline):
     cfg_f, cfg_w = fa.config, wa.config
     assert cfg_f["gpu_kv_buffer_addrs"] == [a.ctypes.data]
     assert cfg_w["gpu_kv_buffer_addrs"] == [b.ctypes.data]
-    reject(lambda: stack(cfg_w), "preceding FA")
+    reject(lambda: stack(cfg_w), "first member")
     expired = stack(cfg_f)
     del expired
     gc.collect()
-    reject(lambda: stack(cfg_w), "preceding FA")
+    reject(lambda: stack(cfg_w), "first member")
     alone = worker(fa_only=True)
     assert alone.wa_store is None and alone.fa_store.lookup(key).tolist() == [True]
     with ThreadPoolExecutor(max_workers=1) as pool:
-        assert pool.submit(reject, lambda: stack(cfg_w)).result()
+        pool.submit(reject, lambda: stack(cfg_w), "first member").result()
     partner = stack(cfg_w)
     del alone
     assert partner.lookup(key).tolist() == [True]
-    reject(lambda: stack(cfg_w))
+    reject(lambda: stack(cfg_w), "first member")
     scheduler = worker(fa_only=True)
     scheduler._role = "scheduler"
     scheduler.window_group_ids = (1,)
@@ -346,10 +346,10 @@ def validate(env, directory, baseline):
     for addr, size in ((0, 0), (-1, 512), (4096, -1)):
         invalid = {"gpu_kv_buffer_addrs": [addr], "gpu_kv_buffer_sizes": [size]}
         reject(lambda: stack(sf.config | invalid), "invalid GPU KV cache range")
-        reject(lambda: stack(sw.config), "preceding FA")
+        reject(lambda: stack(sw.config), "first member")
         valid_fa = stack(sf.config)
         reject(lambda: stack(sw.config | invalid), "invalid GPU KV cache range")
-        reject(lambda: stack(sw.config), "preceding FA")
+        reject(lambda: stack(sw.config), "first member")
         del valid_fa
     print(
         "PASS Scheduler FA/WA reject invalid ranges and consume the pending candidate"
@@ -357,36 +357,34 @@ def validate(env, directory, baseline):
     for invalid in (0, 1, "true", "false"):
         first = stack(cfg_f)
         reject(lambda: stack(dict(cfg_f, asu_shared_client=invalid)))
-        reject(lambda: stack(cfg_w), "preceding FA")
-    for ids, message in (
-        ([1, 1], "distinct"),
-        ([0, 2**32], "distinct"),
-        ([1], "exactly 2"),
-        ([1, 2, 3], "exactly 2"),
-    ):
+        reject(lambda: stack(cfg_w), "first member")
+    for config in (cfg_f, cfg_w):
         first = stack(cfg_f)
-        reject(lambda: stack(dict(cfg_f, kv_ns_ids=ids)), message)
-        reject(lambda: stack(cfg_w), "preceding FA")
+        missing = dict(config)
+        del missing["asu_shared_members"]
+        reject(lambda: stack(missing), "asu_shared_members")
+        reject(lambda: stack(cfg_w), "first member")
+    for ids in ([1, 1], [0, 2**32], [1], [1, 2, 3]):
+        first = stack(cfg_f)
+        reject(lambda: stack(dict(cfg_f, kv_ns_ids=ids)), "one distinct value")
+        reject(lambda: stack(cfg_w), "first member")
     for raw, converted in (([-1, 6], [2**32 - 1, 6]), ([1, 2**32], [1, 0])):
         first = stack(dict(cfg_f, kv_ns_ids=raw, asu_mode="transport"))
         partner = stack(dict(cfg_w, kv_ns_ids=converted))
         assert first.lookup(key).tolist() == [converted[0] in (0, 2**32 - 1)]
         assert partner.lookup(key).tolist() == [converted[1] in (0, 2**32 - 1)]
-    first = stack(cfg_f)
-    reject(
-        lambda: stack(dict(cfg_w, unique_id="other_fawa_wa", kv_ns_ids=[0, 11])),
-        "preceding FA",
-    )
-    reject(lambda: stack(cfg_w), "preceding FA")
-    assert first.lookup(key).tolist() == [True]
-    first = stack(cfg_f)
-    partner = stack(dict(cfg_w, kv_ns_ids=[0, 11]))
-    assert first.lookup(key).tolist() == [True]
-    assert partner.lookup(key).tolist() == [False]
-    reject(lambda: stack(cfg_w), "preceding FA")
+    for patch in (
+        {"unique_id": "other_fawa_wa"},
+        {"asu_shared_members": ["csa", "wa"]},
+        {"kv_ns_ids": [0, 11]},
+    ):
+        first = stack(cfg_f)
+        reject(lambda: stack(cfg_w | patch), "first member")
+        reject(lambda: stack(cfg_w), "first member")
+        assert first.lookup(key).tolist() == [True]
     for patch in (
         {"unique_id": "engine_fawa_wa_extra"},
-        {"unique_id": "_fawa_wa"},
+        {"unique_id": "_wa"},
         {"kv_ns_ids": [1, 1]},
         {"kv_ns_ids": [1]},
         {"kv_ns_ids": ["bad"]},
@@ -395,11 +393,11 @@ def validate(env, directory, baseline):
     ):
         first = stack(cfg_f)
         reject(lambda: stack(cfg_w | patch))
-        reject(lambda: stack(cfg_w), "preceding FA")
+        reject(lambda: stack(cfg_w), "first member")
         assert first.lookup(key).tolist() == [True]
     first = stack(cfg_f)
     independent = stack(dict(cfg_w, asu_shared_client=False))
-    reject(lambda: stack(cfg_w), "preceding FA")
+    reject(lambda: stack(cfg_w), "first member")
     assert independent.lookup(key).tolist() == [False]
     independent_key = [b"y" * 16]
     assert independent.lookup(independent_key).tolist() == [False]
@@ -467,7 +465,7 @@ def validate(env, directory, baseline):
 
     reject(lambda: worker(before_bad_wa=submit_fa), "invalid GPU KV cache range")
     ((first, task),) = submitted
-    reject(lambda: stack(cfg_w), "preceding FA")
+    reject(lambda: stack(cfg_w), "first member")
     first.check(task)
     first.wait(task)
     assert np.all(a[2048:2560] == 17)

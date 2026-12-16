@@ -182,23 +182,17 @@ void ReadClientAttr(const Detail::Dictionary& inConfig, const std::string& yamlK
     if (TryGetStringLike(inConfig, yamlKey, value)) { config.clientAttrs[attrKey] = value; }
 }
 
-bool HasRole(std::string_view uniqueId, std::string_view suffix)
+Status ReadSharedMembers(const Detail::Dictionary& inConfig,
+                         const std::vector<std::uint32_t>& nsIds, std::vector<std::string>& members)
 {
-    return uniqueId.size() > suffix.size() &&
-           uniqueId.substr(uniqueId.size() - suffix.size()) == suffix;
-}
-
-Status ReadSharedMembers(const Detail::Dictionary& inConfig, const std::vector<std::uint32_t>& nsIds,
-                         std::vector<std::string>& members)
-{
-    const std::string key = "asu_shared_members";
-    if (!inConfig.Contains(key)) { return Status::OK(); }
     try {
-        inConfig.Get(key, members);
+        inConfig.Get("asu_shared_members", members);
     } catch (const std::bad_any_cast&) {
         return Status::InvalidParam("asu_shared_members must be a list of strings");
     }
-    if (members.empty()) { return Status::InvalidParam("asu_shared_members is empty"); }
+    if (members.empty()) {
+        return Status::InvalidParam("asu_shared_client requires a nonempty asu_shared_members list");
+    }
 
     std::unordered_set<std::string_view> names;
     for (const auto& member : members) {
@@ -235,6 +229,7 @@ struct SharedClientCandidate {
 };
 
 // Members of a group are set up consecutively on the same thread.
+// The candidate holds a weak reference so it cannot extend the client's lifetime.
 thread_local SharedClientCandidate pendingSharedClient;
 
 void PublishSharedClient(SharedClientCandidate candidate, const std::shared_ptr<kv::KvClient>& client)
@@ -259,6 +254,8 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     transportConfig.maxInflightBytes = config.maxInflightBytes;
     transportConfig.providerType = config.transProviderType;
 
+    // The first NSID is the inline transport default in shared mode.
+    // Each Store overrides it with its own namespace on requests.
     const auto nsIndex =
         config.sharedClient || config.uniqueId.find("_fawa_wa") == std::string::npos ? 0U : 1U;
     transportConfig.attrs["kv_ns_id"] = std::to_string(config.kvNsIds[nsIndex]);
@@ -340,6 +337,7 @@ public:
 
     Status Setup(const Detail::Dictionary& inConfig) override
     {
+        // Consume the candidate before validation. Only successful shared setup republishes it.
         auto candidate = std::exchange(pendingSharedClient, {});
         auto config = ParseConfig(inConfig);
         NormalizeAsuShardConfig(config);
@@ -372,6 +370,7 @@ public:
                 UC_ERROR("Failed to init ASU client: {}.", asuStatus.message);
                 return ConvertStatus(asuStatus);
             }
+            // Shut down the client when its last owner releases it.
             client_.reset(client.release(), [](kv::KvClient* client) {
                 LogAsuStatus("shutdown client", client->Shutdown());
                 delete client;
@@ -499,62 +498,42 @@ private:
                          bool& createClient)
     {
         const std::string_view uniqueId = config_.uniqueId;
+        // The last underscore separates the member from a group name that may contain underscores.
         const auto separator = uniqueId.rfind('_');
         const auto& nsIds = config_.kvNsIds;
         std::vector<std::string> members;
         auto status = ReadSharedMembers(inConfig, nsIds, members);
         if (status.Failure()) { return status; }
 
-        const bool explicitMembers = !members.empty();
-        std::size_t memberIndex;
-        if (explicitMembers) {
-            if (separator == std::string_view::npos || separator == 0) {
-                return Status::InvalidParam(
-                    "unique_id must be <group>_<member> for asu_shared_members");
-            }
-            const auto member =
-                std::find(members.begin(), members.end(), uniqueId.substr(separator + 1));
-            if (member == members.end()) {
-                return Status::InvalidParam("unique_id member must be listed in asu_shared_members");
-            }
-            memberIndex = static_cast<std::size_t>(member - members.begin());
-        } else {
-            if (HasRole(uniqueId, "_fawa_fa")) {
-                memberIndex = 0;
-            } else if (HasRole(uniqueId, "_fawa_wa")) {
-                memberIndex = 1;
-            } else {
-                return Status::InvalidParam(
-                    "asu_shared_client requires a _fawa_fa or _fawa_wa suffix");
-            }
-            if (nsIds.size() != 2 || nsIds[0] == nsIds[1]) {
-                return Status::InvalidParam("kv_ns_ids must contain exactly 2 distinct values");
-            }
+        if (separator == std::string_view::npos || separator == 0) {
+            return Status::InvalidParam(
+                "unique_id must be <group>_<member> for asu_shared_members");
         }
-
         const auto groupId = uniqueId.substr(0, separator);
         const auto memberId = uniqueId.substr(separator + 1);
+        const auto member = std::find(members.begin(), members.end(), memberId);
+        if (member == members.end()) {
+            return Status::InvalidParam("unique_id member must be listed in asu_shared_members");
+        }
+        // Configuration order fixes the member-to-NSID mapping regardless of join order.
+        const auto memberIndex = static_cast<std::size_t>(member - members.begin());
         kvns_ = std::to_string(nsIds[memberIndex]);
+        // The first configured member starts a new group.
         createClient = memberIndex == 0;
         if (createClient) {
-            candidate = {std::string{groupId}, {}, {std::string{memberId}}, std::move(members), {}};
-            if (explicitMembers) { candidate.configuredNsIds = nsIds; }
+            candidate = {
+                std::string{groupId}, {}, {std::string{memberId}}, std::move(members), nsIds};
             return Status::OK();
         }
 
-        const bool sameMapping = candidate.configuredMembers == members &&
-                                 (!explicitMembers || candidate.configuredNsIds == nsIds);
+        const bool sameMapping =
+            candidate.configuredMembers == members && candidate.configuredNsIds == nsIds;
         client_ = sameMapping ? candidate.Join(groupId, memberId) : nullptr;
         if (client_) { return Status::OK(); }
 
-        if (explicitMembers) {
-            return Status::InvalidParam(
-                "shared ASU Store requires the first member on the same thread and in the same "
-                "group, matching asu_shared_members and kv_ns_ids, with no duplicate member");
-        }
         return Status::InvalidParam(
-            "shared ASU WA Store requires a preceding FA Store on the same thread and "
-            "in the same group, with no previous WA Store in the group");
+            "shared ASU Store requires the first member on the same thread and in the same "
+            "group, matching asu_shared_members and kv_ns_ids, with no duplicate member");
     }
 
     Status RegisterKVCaches(const KVCacheRegistration* registrations, std::size_t count)
@@ -1139,6 +1118,8 @@ private:
     kv::MRHandle FindPersistentHandle(const kv::MemoryRegion& region) const
     {
         std::lock_guard<std::mutex> lock(persistentRegionsMu_);
+        // Search this Store's registrations even when the client is shared.
+        // Regions may overlap, but a single region must cover the entire buffer.
         for (const auto& persistent : persistentRegions_) {
             if (region.addr < persistent.region.addr || region.size > persistent.region.size) {
                 continue;

@@ -1803,14 +1803,21 @@ TEST(UCAsuStoreTest, RejectsInvalidKvCacheConfigBeforeClientInit)
 
 namespace {
 
-UC::Detail::Dictionary MakeSharedConfig(std::string side)
+UC::Detail::Dictionary MakeFawaConfig(const std::string& side)
 {
     auto config = MakeBaseConfig();
     config.Set("enable_metrics", false);
-    config.Set("asu_shared_client", true);
     config.Set("unique_id", "engine_fawa_wa_name_fawa_" + side);
     config.Set("asu_ids", std::vector<ssize_t>{1001});
     config.Set("kv_ns_ids", std::vector<ssize_t>{0, static_cast<ssize_t>(UINT32_MAX)});
+    return config;
+}
+
+UC::Detail::Dictionary MakeSharedConfig(const std::string& side)
+{
+    auto config = MakeFawaConfig(side);
+    config.Set("asu_shared_client", true);
+    config.Set("asu_shared_members", std::vector<std::string>{"fa", "wa"});
     return config;
 }
 
@@ -1819,6 +1826,7 @@ const std::vector<std::string> sharedMemberNames{"writer", "Verifier", "reader"}
 UC::Detail::Dictionary MakeSharedMembersConfig(const std::string& member)
 {
     auto config = MakeSharedConfig(member);
+    config.Set("unique_id", "engine_group_" + member);
     config.Set("asu_shared_members", sharedMemberNames);
     config.Set("kv_ns_ids", std::vector<ssize_t>{0, static_cast<ssize_t>(UINT32_MAX), 37});
     return config;
@@ -1920,7 +1928,7 @@ TEST(UCAsuSharedClientTest, RejectsBadOptionsAndMissingOrExpiredFa)
     UC::AsuStore::AsuStore store;
     const auto state = UseFakeClient(store);
     auto config = MakeSharedConfig("fa");
-    for (const auto* id : {"_fawa_fa", "engine_fawa_fa_extra", "engine_fawa_wa.", "engine"}) {
+    for (const auto* id : {"_fa", "engine_fawa_fa_extra", "engine_fawa_wa.", "engine"}) {
         config.Set("unique_id", std::string(id));
         EXPECT_TRUE(store.Setup(config).Failure()) << id;
     }
@@ -1965,7 +1973,7 @@ TEST(UCAsuSharedClientTest, IndependentSetupClearsNamespaceAfterFailedSharedSetu
     const auto state = UseFakeClient(store);
     auto config = MakeSharedConfig("wa");
     const auto failedSetup = store.Setup(config);
-    ASSERT_NE(failedSetup.ToString().find("preceding FA"), std::string::npos);
+    ASSERT_NE(failedSetup.ToString().find("first member"), std::string::npos);
 
     config.Set("asu_shared_client", false);
     ASSERT_TRUE(store.Setup(config).Success());
@@ -1999,7 +2007,7 @@ TEST(UCAsuSharedClientTest, ReplacesSameGroupAndRejectsDuplicateWaAndOtherThread
     EXPECT_EQ(firstState->registrationCalls, 0U);
     EXPECT_EQ(latestState->registrationCalls, 1U);
     EXPECT_TRUE(waState->initConfigs.empty());
-    EXPECT_NE(secondWa.Setup(MakeSharedConfig("wa")).ToString().find("preceding FA"),
+    EXPECT_NE(secondWa.Setup(MakeSharedConfig("wa")).ToString().find("first member"),
               std::string::npos);
     EXPECT_FALSE(latest.Dump(MakeSharedTask(0x3000)).HasValue());
 }
@@ -2010,6 +2018,10 @@ TEST(UCAsuSharedClientTest, EverySetupConsumesCandidateAndInvalidWaLeavesFaUsabl
     for (const auto& change : std::vector<Change>{
              [](auto& config) { config.Set("kv_ns_ids", std::vector<ssize_t>{1, 1}); },
              [](auto& config) { config.Set("kv_ns_ids", std::vector<ssize_t>{1}); },
+             [](auto& config) { config.Set("kv_ns_ids", std::vector<ssize_t>{0, 11}); },
+             [](auto& config) {
+                 config.Set("asu_shared_members", std::vector<std::string>{"other", "wa"});
+             },
              [](auto& config) { config.SetNumber("asu_wait_timeout_ms", 0); },
              [](auto& config) { config.Set("asu_ids", std::vector<ssize_t>{-1}); }}) {
         UC::AsuStore::AsuStore fa, wrongWa, laterWa;
@@ -2229,12 +2241,12 @@ TEST(UCAsuSharedClientTest, RejectsMissingOrInvalidClientFileAndRequiresTwoNames
         config.Set("asu_trans_provider_backend", std::string{"aicpu"});
         config.Set("asu_config_path", path.string());
         auto badConfig = config;
-        badConfig.Set("kv_ns_ids", std::vector<ssize_t>{0});
         badConfig.Set("unique_id", std::string{"engine_fawa_fa_extra"});
-        EXPECT_NE(invalid.Setup(badConfig).ToString().find("requires a _fawa_fa or _fawa_wa suffix"),
+        EXPECT_NE(invalid.Setup(badConfig).ToString().find("unique_id member must be listed"),
                   std::string::npos);
         badConfig.Set("unique_id", std::string{"engine_fawa_wa_name_fawa_fa"});
-        EXPECT_NE(invalid.Setup(badConfig).ToString().find("kv_ns_ids must contain exactly 2"),
+        badConfig.Set("kv_ns_ids", std::vector<ssize_t>{0});
+        EXPECT_NE(invalid.Setup(badConfig).ToString().find("kv_ns_ids must contain one distinct"),
                   std::string::npos);
         ASSERT_TRUE(fa.Setup(MakeSharedConfig("fa")).Success());
         const auto status = invalid.Setup(config);
@@ -2317,7 +2329,7 @@ TEST(UCAsuSharedClientTest, FailedWaRegistrationReleasesItsReferenceAndKeepsSubm
         EXPECT_EQ(state->registrationCalls, 2U);
         EXPECT_TRUE(waState->initConfigs.empty());
         UC::AsuStore::AsuStore retry;
-        EXPECT_NE(retry.Setup(waConfig).ToString().find("preceding FA"), std::string::npos);
+        EXPECT_NE(retry.Setup(waConfig).ToString().find("first member"), std::string::npos);
         EXPECT_EQ(state->shutdownCalls, 0U);
         EXPECT_TRUE(fa->Check(submitted.Value()).Value());
         EXPECT_TRUE(fa->Wait(submitted.Value()).Success());
@@ -2346,7 +2358,7 @@ TEST(UCAsuSharedClientTest, FaRegistrationExceptionClearsPreviousCandidate)
     ASSERT_TRUE(failingState);
     EXPECT_EQ(failingState->registrationCalls, 1U);
     EXPECT_EQ(failingState->shutdownCalls, 1U);
-    EXPECT_NE(retry.Setup(MakeSharedConfig("wa")).ToString().find("preceding FA"),
+    EXPECT_NE(retry.Setup(MakeSharedConfig("wa")).ToString().find("first member"),
               std::string::npos);
     const auto block = MakeSharedTask(0x1000).front().owner;
     EXPECT_TRUE(fa.Lookup(&block, 1).HasValue());
@@ -2457,10 +2469,9 @@ TEST(UCAsuSharedClientTest, WaUsesPrecedingClientWithLocalDeviceAndNamespace)
     const auto faConfig = config;
     config.Set("unique_id", std::string{"other_fawa_wa"});
     config.SetNumber("device_id", 1);
-    config.Set("kv_ns_ids", std::vector<ssize_t>{10, 11});
-    EXPECT_NE(rejected.Setup(config).ToString().find("preceding FA"), std::string::npos);
+    EXPECT_NE(rejected.Setup(config).ToString().find("first member"), std::string::npos);
     EXPECT_TRUE(rejectedState->initConfigs.empty());
-    EXPECT_NE(retry.Setup(MakeSharedConfig("wa")).ToString().find("preceding FA"),
+    EXPECT_NE(retry.Setup(MakeSharedConfig("wa")).ToString().find("first member"),
               std::string::npos);
     const auto block = MakeSharedTask(0x1000).front().owner;
     ASSERT_TRUE(fa.Lookup(&block, 1).HasValue());
@@ -2475,7 +2486,7 @@ TEST(UCAsuSharedClientTest, WaUsesPrecedingClientWithLocalDeviceAndNamespace)
     EXPECT_EQ(newState->registeredRegions[1].deviceId, 1);
     ASSERT_TRUE(newFa.Lookup(&block, 1).HasValue());
     ASSERT_TRUE(wa.Lookup(&block, 1).HasValue());
-    EXPECT_EQ(newState->queryNamespaces, (std::vector<std::string>{"0", "11"}));
+    EXPECT_EQ(newState->queryNamespaces, (std::vector<std::string>{"0", "4294967295"}));
 }
 
 TEST(UCAsuSharedClientTest, ThreeMembersRegisterAndCloseWithLastHolder)
@@ -2719,21 +2730,25 @@ TEST(UCAsuSharedClientTest, RejectsRepeatedNamedMemberWithIdenticalMapping)
     EXPECT_TRUE(remaining.Setup(MakeSharedMembersConfig("Verifier")).Failure());
 }
 
-TEST(UCAsuSharedClientTest, RejectsMixingNamedAndLegacyMembers)
+TEST(UCAsuSharedClientTest, FawaRequiresMembersOnlyWhenSharing)
 {
-    for (const bool namedFirst : {false, true}) {
-        UC::AsuStore::AsuStore first, other, retry;
-        UseFakeClient(first);
-        const auto otherState = UseFakeClient(other);
-        auto named = [](const std::string& member) {
-            auto config = MakeSharedConfig(member);
-            config.Set("asu_shared_members", std::vector<std::string>{"fa", "wa"});
-            return config;
-        };
-        ASSERT_TRUE(first.Setup(namedFirst ? named("fa") : MakeSharedConfig("fa")).Success());
-        EXPECT_TRUE(other.Setup(namedFirst ? MakeSharedConfig("wa") : named("wa")).Failure());
-        EXPECT_TRUE(otherState->initConfigs.empty());
-        EXPECT_TRUE(retry.Setup(namedFirst ? named("wa") : MakeSharedConfig("wa")).Failure());
+    for (const auto* member : {"fa", "wa"}) {
+        UC::AsuStore::AsuStore fa, store, retry;
+        UseFakeClient(fa);
+        const auto state = UseFakeClient(store);
+        ASSERT_TRUE(fa.Setup(MakeSharedConfig("fa")).Success());
+        auto config = MakeFawaConfig(member);
+        config.Set("asu_shared_client", true);
+        const auto status = store.Setup(config);
+        ASSERT_TRUE(status.Failure()) << member;
+        EXPECT_NE(status.ToString().find("asu_shared_members"), std::string::npos);
+        EXPECT_TRUE(state->initConfigs.empty());
+        EXPECT_NE(retry.Setup(MakeSharedConfig("wa")).ToString().find("first member"),
+                  std::string::npos);
+
+        config.Set("asu_shared_client", false);
+        ASSERT_TRUE(store.Setup(config).Success());
+        EXPECT_EQ(state->initConfigs.size(), 1U);
     }
 }
 

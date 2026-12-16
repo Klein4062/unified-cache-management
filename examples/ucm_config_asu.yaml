@@ -19,19 +19,17 @@ ucm_connectors:
       asu_trans_provider_backend: "aiv"
       # 0 creates one provider per transport; 1 shares one provider within this client process.
       asu_shared_provider: 0
-      # With sharing enabled, the default uses _fawa_fa and _fawa_wa suffixes
-      # and two distinct kv_ns_ids in FA, WA order.
-      # Explicit members map to distinct kv_ns_ids in list order. Use nonempty,
+      # Sharing requires asu_shared_members and one distinct kv_ns_id per member.
+      # Members map to kv_ns_ids in list order. Use nonempty,
       # unique, case-sensitive names without underscores. Each unique_id has
       # the form <group>_<member>, with a nonempty group.
+      # Every Store in the group must use the same member and ID lists in the same order.
       # Set up members consecutively on one thread, starting with the client creator
       # at the head of the list. The Connector must already provide these Stores.
       asu_shared_client: false
-      # For a Connector providing fa, wa, and csa, enable sharing and replace kv_ns_ids below.
-      # asu_shared_members: [fa, wa, csa]
-      # kv_ns_ids: [100, 101, 102]
-
-      # For the default FAWA mapping, replace the value below with [100, 101].
+      # For FAWA, enable sharing, uncomment the next line and set kv_ns_ids to [100, 101].
+      # asu_shared_members: [fa, wa]
+      # For three stores, use [fa, wa, csa] and [100, 101, 102] respectively.
       # Sharing hashes the decimal text of each integer to a physical NSID.
       # For [100, 101], the physical IDs are [3487791290, 1384650386].
       # Check physical IDs for collisions before deployment. Mixed sharing settings
