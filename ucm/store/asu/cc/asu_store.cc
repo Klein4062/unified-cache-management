@@ -36,6 +36,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include "kv_client.h"
@@ -182,61 +183,99 @@ void ReadClientAttr(const Detail::Dictionary& inConfig, const std::string& yamlK
     if (TryGetStringLike(inConfig, yamlKey, value)) { config.clientAttrs[attrKey] = value; }
 }
 
-Status ReadSharedMembers(const Detail::Dictionary& inConfig,
-                         const std::vector<std::uint32_t>& nsIds, std::vector<std::string>& members)
+using NamespaceRules = std::unordered_map<std::string, std::string>;
+
+struct NamespaceSelection {
+    NamespaceRules rules;
+    std::string matchedKey;
+};
+
+Status ResolveNamespace(const Detail::Dictionary& inConfig, Config& config,
+                        NamespaceSelection& selection)
 {
-    try {
-        inConfig.Get("asu_shared_members", members);
-    } catch (const std::bad_any_cast&) {
-        return Status::InvalidParam("asu_shared_members must be a list of strings");
-    }
-    if (members.empty()) {
-        return Status::InvalidParam("asu_shared_client requires a nonempty asu_shared_members list");
+    const std::string_view id = config.uniqueId;
+    const bool multiStore = id.find("_fawa_") != std::string_view::npos;
+    if (!inConfig.Contains("kv_ns_ids")) {
+        if (config.sharedClient || multiStore) {
+            return Status::InvalidParam("kv_ns_ids is required for shared or multi-Store setup");
+        }
+        return Status::OK();
     }
 
-    std::unordered_set<std::string_view> names;
-    for (const auto& member : members) {
-        if (member.empty() || member.find('_') != std::string::npos || !names.insert(member).second) {
-            return Status::InvalidParam(
-                "asu_shared_members requires unique nonempty names without underscores");
+    auto& rules = selection.rules;
+    try {
+        inConfig.Get("kv_ns_ids", rules);
+    } catch (const std::bad_any_cast&) {
+        if (config.sharedClient) {
+            return Status::InvalidParam("asu_shared_client requires a kv_ns_ids dictionary");
         }
+        try {
+            inConfig.GetNumbers("kv_ns_ids", config.kvNsIds);
+        } catch (const std::bad_any_cast&) {
+            return Status::InvalidParam("kv_ns_ids must be a dictionary or an integer list");
+        }
+        const auto expected = multiStore ? 2U : 1U;
+        if (config.configPath.empty() && config.kvNsIds.size() != expected) {
+            return Status::InvalidParam("kv_ns_ids must contain exactly {} value(s)", expected);
+        }
+        return Status::OK();
     }
-    const std::unordered_set<std::uint32_t> uniqueNsIds(nsIds.begin(), nsIds.end());
-    if (nsIds.size() != members.size() || uniqueNsIds.size() != nsIds.size()) {
-        return Status::InvalidParam(
-            "kv_ns_ids must contain one distinct value per asu_shared_members entry");
+
+    if (rules.empty()) {
+        return Status::InvalidParam("kv_ns_ids must be a nonempty dictionary of strings");
+    }
+    if (multiStore && rules.size() == 1) {
+        return Status::InvalidParam("kv_ns_ids needs at least two rules for multi-Store setup");
+    }
+    std::unordered_set<std::string_view> namespaces;
+    for (const auto& [key, value] : rules) {
+        if (key.empty() || value.empty() || !namespaces.insert(value).second) {
+            return Status::InvalidParam(
+                "kv_ns_ids requires nonempty keys and distinct nonempty values");
+        }
+        if (key.find('*', 1) != std::string::npos || (key == "*" && rules.size() != 1)) {
+            return Status::InvalidParam("Invalid wildcard in kv_ns_ids rule '{}'", key);
+        }
+        bool matches = id == key;
+        if (key.front() == '*') {
+            const auto suffix = std::string_view(key).substr(1);
+            matches = !id.empty() && id.size() >= suffix.size() &&
+                      id.substr(id.size() - suffix.size()) == suffix;
+        }
+        if (!matches) { continue; }
+        if (!selection.matchedKey.empty()) {
+            return Status::InvalidParam("Multiple kv_ns_ids rules match unique_id '{}'", id);
+        }
+        selection.matchedKey = key;
+    }
+    if (selection.matchedKey.empty()) {
+        return Status::InvalidParam("No kv_ns_ids rule matches unique_id '{}'", id);
     }
     return Status::OK();
 }
 
 struct SharedClientCandidate {
-    std::string groupId;
     std::weak_ptr<kv::KvClient> client;
-    std::vector<std::string> joinedMembers;
-    std::vector<std::string> configuredMembers;
-    std::vector<std::uint32_t> configuredNsIds;
+    NamespaceRules rules;
+    std::unordered_set<std::string> joinedKeys;
 
-    std::shared_ptr<kv::KvClient> Join(std::string_view group, std::string_view member)
+    std::shared_ptr<kv::KvClient> Join(NamespaceSelection& selection)
     {
-        if (groupId != group ||
-            std::find(joinedMembers.begin(), joinedMembers.end(), member) != joinedMembers.end()) {
-            return {};
+        std::shared_ptr<kv::KvClient> existing;
+        if (rules == selection.rules && !joinedKeys.count(selection.matchedKey)) {
+            existing = client.lock();
         }
-        auto existing = client.lock();
-        if (existing) { joinedMembers.emplace_back(member); }
+        if (!existing) {
+            rules = std::move(selection.rules);
+            joinedKeys.clear();
+        }
+        joinedKeys.insert(std::move(selection.matchedKey));
         return existing;
     }
 };
 
-// Members of a group are set up consecutively on the same thread.
-// The candidate holds a weak reference so it cannot extend the client's lifetime.
+// Consecutive shared Stores on this thread can join until every rule has been used.
 thread_local SharedClientCandidate pendingSharedClient;
-
-void PublishSharedClient(SharedClientCandidate candidate, const std::shared_ptr<kv::KvClient>& client)
-{
-    candidate.client = client;
-    pendingSharedClient = std::move(candidate);
-}
 
 }  // namespace
 
@@ -254,11 +293,10 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     transportConfig.maxInflightBytes = config.maxInflightBytes;
     transportConfig.providerType = config.transProviderType;
 
-    // The first NSID is the inline transport default in shared mode.
-    // Each Store overrides it with its own namespace on requests.
-    const auto nsIndex =
-        config.sharedClient || config.uniqueId.find("_fawa_wa") == std::string::npos ? 0U : 1U;
-    transportConfig.attrs["kv_ns_id"] = std::to_string(config.kvNsIds[nsIndex]);
+    if (config.configPath.empty() && !config.kvNsIds.empty()) {
+        const auto nsIndex = config.uniqueId.find("_fawa_wa") == std::string::npos ? 0U : 1U;
+        transportConfig.attrs["kv_ns_id"] = std::to_string(config.kvNsIds[nsIndex]);
+    }
     if (!config.localIp.empty()) { transportConfig.attrs["localIp"] = config.localIp; }
     transportConfig.attrs["sc"] = config.sc ? "true" : "false";
 
@@ -341,7 +379,10 @@ public:
         auto candidate = std::exchange(pendingSharedClient, {});
         auto config = ParseConfig(inConfig);
         NormalizeAsuShardConfig(config);
-        auto status = CheckConfig(config);
+        NamespaceSelection selection;
+        auto status = ResolveNamespace(inConfig, config, selection);
+        if (status.Failure()) { return status; }
+        status = CheckConfig(config);
         if (status.Failure()) { return status; }
 
         if (config.enableMetrics) {
@@ -352,14 +393,9 @@ public:
 
         tensorLayout_ = ParseTensorLayout(config.tensorLayout);
         config_ = std::move(config);
-        kvns_.clear();
-        bool createClient = true;
-        if (config_.sharedClient) {
-            status = PrepareShared(inConfig, candidate, createClient);
-            if (status.Failure()) { return status; }
-        }
-
-        if (createClient) {
+        kvns_ = selection.rules.empty() ? std::string{} : selection.rules.at(selection.matchedKey);
+        if (config_.sharedClient) { client_ = candidate.Join(selection); }
+        if (!config_.sharedClient || !client_) {
             auto client = CreateClient(config_);
             auto asuConfig = BuildKvClientConfig(config_);
             auto asuStatus = config_.configPath.empty()
@@ -392,7 +428,10 @@ public:
         }
 
         ShowConfig(config_);
-        if (config_.sharedClient) { PublishSharedClient(std::move(candidate), client_); }
+        if (config_.sharedClient && candidate.joinedKeys.size() < candidate.rules.size()) {
+            candidate.client = client_;
+            pendingSharedClient = std::move(candidate);
+        }
         return Status::OK();
     }
 
@@ -494,48 +533,6 @@ public:
     }
 
 private:
-    Status PrepareShared(const Detail::Dictionary& inConfig, SharedClientCandidate& candidate,
-                         bool& createClient)
-    {
-        const std::string_view uniqueId = config_.uniqueId;
-        // The last underscore separates the member from a group name that may contain underscores.
-        const auto separator = uniqueId.rfind('_');
-        const auto& nsIds = config_.kvNsIds;
-        std::vector<std::string> members;
-        auto status = ReadSharedMembers(inConfig, nsIds, members);
-        if (status.Failure()) { return status; }
-
-        if (separator == std::string_view::npos || separator == 0) {
-            return Status::InvalidParam(
-                "unique_id must be <group>_<member> for asu_shared_members");
-        }
-        const auto groupId = uniqueId.substr(0, separator);
-        const auto memberId = uniqueId.substr(separator + 1);
-        const auto member = std::find(members.begin(), members.end(), memberId);
-        if (member == members.end()) {
-            return Status::InvalidParam("unique_id member must be listed in asu_shared_members");
-        }
-        // Configuration order fixes the member-to-NSID mapping regardless of join order.
-        const auto memberIndex = static_cast<std::size_t>(member - members.begin());
-        kvns_ = std::to_string(nsIds[memberIndex]);
-        // The first configured member starts a new group.
-        createClient = memberIndex == 0;
-        if (createClient) {
-            candidate = {
-                std::string{groupId}, {}, {std::string{memberId}}, std::move(members), nsIds};
-            return Status::OK();
-        }
-
-        const bool sameMapping =
-            candidate.configuredMembers == members && candidate.configuredNsIds == nsIds;
-        client_ = sameMapping ? candidate.Join(groupId, memberId) : nullptr;
-        if (client_) { return Status::OK(); }
-
-        return Status::InvalidParam(
-            "shared ASU Store requires the first member on the same thread and in the same "
-            "group, matching asu_shared_members and kv_ns_ids, with no duplicate member");
-    }
-
     Status RegisterKVCaches(const KVCacheRegistration* registrations, std::size_t count)
     {
         if (!client_) { return Status::Error("ASU client is not initialized"); }
@@ -684,7 +681,6 @@ private:
         inConfig.GetNumbers("asu_ports", config.asuPorts);
         inConfig.Get("asu_local_ip", config.localIp);
         inConfig.Get("asu_name_prefix", config.asuNamePrefix);
-        inConfig.GetNumbers("kv_ns_ids", config.kvNsIds);
         inConfig.GetNumber("asu_wait_timeout_ms", config.waitTimeoutMs);
         inConfig.GetNumber("asu_query_timeout_ms", config.queryTimeoutMs);
         inConfig.GetNumber("asu_max_error_count", config.maxErrorCount);
@@ -819,15 +815,6 @@ private:
                        static_cast<std::uint64_t>(port) > std::numeric_limits<std::uint16_t>::max();
             })) {
             return Status::InvalidParam("asu_ports values must be in range [1, 65535]");
-        }
-        if (!config.sharedClient && config.configPath.empty()) {
-            const auto expectedKvNsCount = config.uniqueId.find("_fawa_") == std::string::npos
-                                               ? std::size_t{1}
-                                               : std::size_t{2};
-            if (config.kvNsIds.size() != expectedKvNsCount) {
-                return Status::InvalidParam("kv_ns_ids must contain exactly {} value(s)",
-                                            expectedKvNsCount);
-            }
         }
         if (config.transProviderType == kv::TransProviderType::UNSUPPORTED) {
             return Status::Unsupported();
@@ -1101,7 +1088,11 @@ private:
         UC_INFO("Set AsuStore::UseBatchIoForSingleKey to {}.", config.useBatchIoForSingleKey);
         UC_INFO("Set AsuStore::AsuIds to {}.", config.asuIds);
         UC_INFO("Set AsuStore::AsuIps to {}.", config.asuIps);
-        UC_INFO("Set AsuStore::KvNsIds to {}.", config.kvNsIds);
+        if (!kvns_.empty()) {
+            UC_INFO("AsuStore uses a per-request namespace.");
+        } else if (!config.kvNsIds.empty() && config.configPath.empty()) {
+            UC_INFO("Set AsuStore::KvNsIds to {}.", config.kvNsIds);
+        }
         UC_INFO("Set AsuStore::ShardSize to {}.", config.shardSize);
         UC_INFO("Set AsuStore::BlockSize to {}.", config.blockSize);
         UC_INFO("Set AsuStore::TensorSizes to {}.", config.tensorSizes);

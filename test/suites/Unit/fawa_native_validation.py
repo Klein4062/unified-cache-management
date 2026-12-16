@@ -135,12 +135,12 @@ def reject(fn, message=None):
     raise AssertionError("operation unexpectedly succeeded")
 
 
-def validate_explicit_members(stack, directory, key):
+def validate_namespace_map(stack, directory, key):
     from ucm.utils import Config
 
-    config_path = directory / "explicit-members.yaml"
+    config_path = directory / "namespace-map.yaml"
 
-    def load_config(members, ids="[100, 101, 102]"):
+    def load_config(ids):
         config_path.write_text(
             dedent(
                 f"""\
@@ -149,7 +149,6 @@ def validate_explicit_members(stack, directory, key):
                     ucm_connector_config:
                       store_pipeline: ASU
                       asu_shared_client: true
-                      asu_shared_members: {members}
                       kv_ns_ids: {ids}
                       asu_ids: [1]
                       asu_trans_provider_backend: fake
@@ -167,7 +166,7 @@ def validate_explicit_members(stack, directory, key):
             "ucm_connector_config"
         ]
 
-    config = load_config("[fa, wa, csa]")
+    config = load_config("{'*_fa': '100', '*_wa': '101', 'explicit_writer_csa': '102'}")
     # Physical NSIDs from xxHash32 of the decimal text with seed 5381.
     expected = {"fa": (3487791290, 17), "wa": (1384650386, 34), "csa": (2006585211, 51)}
     buffers = {member: np.zeros(4096, dtype=np.uint8) for member in expected}
@@ -189,9 +188,10 @@ def validate_explicit_members(stack, directory, key):
             )
         )
 
-    write_order = ("fa", "csa", "wa")
+    write_order = ("csa", "wa", "fa")
     writers = [
-        create_member(member, "explicit_writer", backend) for member in write_order
+        create_member(member, "explicit_writer", backend if i == 0 else fresh_backend)
+        for i, member in enumerate(write_order)
     ]
     for member, store in zip(write_order, writers):
         namespace, value = expected[member]
@@ -201,7 +201,11 @@ def validate_explicit_members(stack, directory, key):
         store.wait(store.dump_data(key, [0], [[buf.ctypes.data]]))
         assert len(list((backend / f"asu-{namespace}").glob("*.bin"))) == 1
 
-    readers = [create_member(member, "explicit_reader", backend) for member in expected]
+    unshared = dict(config, asu_shared_client=False)
+    readers = [
+        create_member(member, "explicit_writer", backend, unshared)
+        for member in expected
+    ]
     for member, store in zip(expected, readers):
         buf = buffers[member]
         buf[:512] = 0
@@ -209,21 +213,33 @@ def validate_explicit_members(stack, directory, key):
         store.wait(store.load_data(key, [0], [[buf.ctypes.data]]))
         assert np.all(buf[:512] == expected[member][1])
 
-    # Replace the same group's client while its existing readers are still alive.
+    # Existing readers and writers remain live while a new group starts.
     fresh = [
-        create_member(member, "explicit_reader", fresh_backend) for member in ("fa", "csa")
+        create_member(member, "explicit_writer", fresh_backend)
+        for member in ("fa", "csa")
     ]
     assert all(store.lookup(key).tolist() == [False] for store in fresh)
     assert all(store.lookup(key).tolist() == [True] for store in readers)
 
-    for invalid in ("[]", "[1, 2]"):
-        malformed = load_config(invalid, "[100, 101]")
+    for ids in ("{'*_fa': 100}", "{1: '100'}", "{'*_fa': false}", "[100, 101]"):
         reject(
-            lambda: create_member("fa", "explicit_invalid_fawa", backend, malformed),
-            "asu_shared_members",
+            lambda: create_member("fa", "explicit_writer", backend, load_config(ids))
         )
+    for shared in (False, True):
+        single = dict(load_config("{'*': '100'}"), asu_shared_client=shared)
+        wildcard = create_member("fa", "single", backend, single)
+        assert wildcard.lookup(key).tolist() == [True]
+    physical = create_member("fa", "single", backend, dict(unshared, kv_ns_ids=[100]))
+    assert physical.lookup(key).tolist() == [False]
+    default = dict(unshared)
+    del default["kv_ns_ids"]
+    single = create_member("fa", "single", backend, default)
+    single.wait(single.dump_data(key, [0], [[buffers["fa"].ctypes.data]]))
+    assert len(list((backend / "asu-0").glob("*.bin"))) == 1
+    shared_default = dict(default, asu_shared_client=True)
+    reject(lambda: create_member("fa", "single", backend, shared_default))
     print(
-        "PASS T6 YAML FA/WA/CSA mapping, reordered joins, same-group replacement and invalid lists"
+        "PASS T6 YAML FA/WA/CSA, exact and suffix keys, shared writes, unshared reads"
     )
 
 
@@ -242,8 +258,11 @@ def validate(env, directory, baseline):
                 "ucm_connector_config": {
                     "store_pipeline": "ASU",
                     "asu_shared_client": shared,
-                    **({"asu_shared_members": ["fa", "wa"]} if shared else {}),
-                    "kv_ns_ids": [0, 2**32 - 1],
+                    "kv_ns_ids": (
+                        {"*_fawa_fa": "0", "*_fawa_wa": "4294967295"}
+                        if shared
+                        else [0, 2**32 - 1]
+                    ),
                     "asu_ids": [1],
                     "asu_ips": ["fake_backend"],
                     "asu_ports": [19001],
@@ -311,7 +330,8 @@ def validate(env, directory, baseline):
         for ns in physical_nsids:
             assert len(list((backend / f"asu-{ns}").glob("*.bin"))) == 1
         print(
-            f"PASS T1 shared={shared}, NSIDs 0/4294967295, same key bytes, payloads {buffers[0][2]}/{buffers[1][2]}"
+            f"PASS T1 shared={shared}, physical NSIDs {physical_nsids[0]}/{physical_nsids[1]}, "
+            f"same key bytes, payloads {buffers[0][2]}/{buffers[1][2]}"
         )
     if baseline:
         return
@@ -319,19 +339,36 @@ def validate(env, directory, baseline):
     cfg_f, cfg_w = fa.config, wa.config
     assert cfg_f["gpu_kv_buffer_addrs"] == [a.ctypes.data]
     assert cfg_w["gpu_kv_buffer_addrs"] == [b.ctypes.data]
-    reject(lambda: stack(cfg_w), "first member")
+    empty = directory / "empty"
+    empty.mkdir()
+
+    def alternate(config):
+        return dict(config, asu_fake_backend_path=str(empty))
+
+    def assert_fresh(config):
+        # A reused client would see the populated backend of the prior Store.
+        assert stack(alternate(config)).lookup(key).tolist() == [False]
+
+    reverse = stack(cfg_w)
+    assert stack(alternate(cfg_f)).lookup(key).tolist() == [True]
+    assert_fresh(cfg_w)
     expired = stack(cfg_f)
     del expired
     gc.collect()
-    reject(lambda: stack(cfg_w), "first member")
+    assert_fresh(cfg_w)
     alone = worker(fa_only=True)
     assert alone.wa_store is None and alone.fa_store.lookup(key).tolist() == [True]
     with ThreadPoolExecutor(max_workers=1) as pool:
-        pool.submit(reject, lambda: stack(cfg_w), "first member").result()
-    partner = stack(cfg_w)
+        pool.submit(assert_fresh, cfg_w).result()
+    partner = stack(alternate(cfg_w))
     del alone
     assert partner.lookup(key).tolist() == [True]
-    reject(lambda: stack(cfg_w), "first member")
+    first = stack(cfg_w)
+    duplicate = stack(alternate(cfg_w))
+    assert (
+        duplicate.lookup(key).tolist() == stack(cfg_f).lookup(key).tolist() == [False]
+    )
+    assert first.lookup(key).tolist() == reverse.lookup(key).tolist() == [True]
     scheduler = worker(fa_only=True)
     scheduler._role = "scheduler"
     scheduler.window_group_ids = (1,)
@@ -340,16 +377,16 @@ def validate(env, directory, baseline):
     assert "device_id" not in sf.config and sf.lookup(key).tolist() == [True]
     assert sw.lookup(key).tolist() == [True]
     print(
-        "PASS T2 Worker FA-only, different-thread and duplicate WA rejected, Scheduler"
+        "PASS T2 Worker FA-only, WA-first, thread isolation, duplicate starts fresh, Scheduler"
     )
 
     for addr, size in ((0, 0), (-1, 512), (4096, -1)):
         invalid = {"gpu_kv_buffer_addrs": [addr], "gpu_kv_buffer_sizes": [size]}
         reject(lambda: stack(sf.config | invalid), "invalid GPU KV cache range")
-        reject(lambda: stack(sw.config), "first member")
+        assert_fresh(sw.config)
         valid_fa = stack(sf.config)
         reject(lambda: stack(sw.config | invalid), "invalid GPU KV cache range")
-        reject(lambda: stack(sw.config), "first member")
+        assert_fresh(sw.config)
         del valid_fa
     print(
         "PASS Scheduler FA/WA reject invalid ranges and consume the pending candidate"
@@ -357,48 +394,49 @@ def validate(env, directory, baseline):
     for invalid in (0, 1, "true", "false"):
         first = stack(cfg_f)
         reject(lambda: stack(dict(cfg_f, asu_shared_client=invalid)))
-        reject(lambda: stack(cfg_w), "first member")
-    for config in (cfg_f, cfg_w):
-        first = stack(cfg_f)
-        missing = dict(config)
-        del missing["asu_shared_members"]
-        reject(lambda: stack(missing), "asu_shared_members")
-        reject(lambda: stack(cfg_w), "first member")
-    for ids in ([1, 1], [0, 2**32], [1], [1, 2, 3]):
-        first = stack(cfg_f)
-        reject(lambda: stack(dict(cfg_f, kv_ns_ids=ids)), "one distinct value")
-        reject(lambda: stack(cfg_w), "first member")
-    for raw, converted in (([-1, 6], [2**32 - 1, 6]), ([1, 2**32], [1, 0])):
-        first = stack(dict(cfg_f, kv_ns_ids=raw, asu_mode="transport"))
-        partner = stack(dict(cfg_w, kv_ns_ids=converted))
-        assert first.lookup(key).tolist() == [converted[0] in (0, 2**32 - 1)]
-        assert partner.lookup(key).tolist() == [converted[1] in (0, 2**32 - 1)]
-    for patch in (
-        {"unique_id": "other_fawa_wa"},
-        {"asu_shared_members": ["csa", "wa"]},
-        {"kv_ns_ids": [0, 11]},
-    ):
-        first = stack(cfg_f)
-        reject(lambda: stack(cfg_w | patch), "first member")
-        reject(lambda: stack(cfg_w), "first member")
-        assert first.lookup(key).tolist() == [True]
+        assert_fresh(cfg_w)
+    for shared in (False, True):
+        missing = dict(cfg_f, asu_shared_client=shared)
+        del missing["kv_ns_ids"]
+        reject(lambda: stack(missing))
+        for ids in (
+            {},
+            {"*": "one"},
+            {"*_fawa_fa": "one"},
+            {"*_fawa_FA": "one", "*_wa": "two"},
+            {"*_fa": "one", "engine_fawa_fa": "two"},
+            {"*_fa": "one", "engine*wa": "two"},
+            {"*_fa": "one", "**_wa": "two"},
+            {"*_fa": "one", "*_wa": "one"},
+            {"*_fa": "", "*_wa": "two"},
+        ):
+            reject(lambda: stack(dict(missing, kv_ns_ids=ids)), "kv_ns_ids")
     for patch in (
         {"unique_id": "engine_fawa_wa_extra"},
-        {"unique_id": "_wa"},
-        {"kv_ns_ids": [1, 1]},
+        {"unique_id": ""},
+        {"kv_ns_ids": [0, 2**32 - 1]},
         {"kv_ns_ids": [1]},
         {"kv_ns_ids": ["bad"]},
+        {"kv_ns_ids": [1, "bad"]},
+        # A parser that stops at the bad entry would leave a valid FAWA mapping.
+        {"kv_ns_ids": {"*_fawa_wa": "4294967295", "*_fawa_fa": "0", "*_csa": 102}},
+        {"kv_ns_ids": {"*_fawa_wa": "4294967295", 1: "0"}},
+        {"kv_ns_ids": None},
+        {"kv_ns_ids": {"*_fa": "one", "*_wa": "one"}},
         {"asu_wait_timeout_ms": 0},
         {"asu_ids": [-1]},
     ):
         first = stack(cfg_f)
         reject(lambda: stack(cfg_w | patch))
-        reject(lambda: stack(cfg_w), "first member")
+        assert_fresh(cfg_w)
         assert first.lookup(key).tolist() == [True]
     first = stack(cfg_f)
+    changed = cfg_w["kv_ns_ids"] | {"*_fawa_fa": "new"}
+    assert_fresh(dict(cfg_w, kv_ns_ids=changed))
+    first = stack(cfg_f)
     independent = stack(dict(cfg_w, asu_shared_client=False))
-    reject(lambda: stack(cfg_w), "first member")
-    assert independent.lookup(key).tolist() == [False]
+    assert_fresh(cfg_w)
+    assert independent.lookup(key).tolist() == [True]
     independent_key = [b"y" * 16]
     assert independent.lookup(independent_key).tolist() == [False]
     b[2048:2560] = 85
@@ -406,13 +444,24 @@ def validate(env, directory, baseline):
         independent.dump_data(independent_key, [0], [[b.ctypes.data + 2048]])
     )
     assert independent.lookup(independent_key).tolist() == [True]
-    first = stack(cfg_f)
+    # No prefix isolation: a different rule in the same map can join on this thread.
+    first = stack(dict(cfg_f, unique_id="A_fawa_fa"))
     partner = stack(
-        dict(cfg_w, asu_client_id="other", asu_wait_timeout_ms=1500, asu_ids=[2])
+        dict(
+            alternate(cfg_w),
+            unique_id="B_fawa_wa",
+            kv_ns_ids=dict(reversed(cfg_w["kv_ns_ids"].items())),
+            asu_client_id="other",
+            asu_wait_timeout_ms=1500,
+            asu_ids=[2],
+        )
     )
     assert first.lookup(key).tolist() == partner.lookup(key).tolist() == [True]
-    assert partner.lookup(independent_key).tolist() == [False]
-    print("PASS T3 config, pairing, converted IDs, FA settings reused, mode isolation")
+    assert partner.lookup(independent_key).tolist() == [True]
+    b[2048:2560] = 0
+    partner.wait(partner.load_data(independent_key, [0], [[b.ctypes.data + 2048]]))
+    assert np.all(b[2048:2560] == 85)
+    print("PASS T3 validation, reordered mapping, cross-prefix reuse, unshared writes")
 
     for name, wa_range, peer_only in (
         ("same", (0, 4096), (None, None)),
@@ -465,7 +514,7 @@ def validate(env, directory, baseline):
 
     reject(lambda: worker(before_bad_wa=submit_fa), "invalid GPU KV cache range")
     ((first, task),) = submitted
-    reject(lambda: stack(cfg_w), "first member")
+    assert_fresh(cfg_w)
     first.check(task)
     first.wait(task)
     assert np.all(a[2048:2560] == 17)
@@ -509,16 +558,22 @@ def validate(env, directory, baseline):
     both_ready = Barrier(2, timeout=10)
 
     def pair(engine):
-        f = stack(dict(cfg_f, unique_id=f"{engine}_fawa_fa"))
+        fa_config, wa_config = (
+            (cfg_f, alternate(cfg_w)) if engine == "A" else (alternate(cfg_f), cfg_w)
+        )
+        f = stack(dict(fa_config, unique_id=f"{engine}_fawa_fa"))
         both_ready.wait()
-        w = stack(dict(cfg_w, unique_id=f"{engine}_fawa_wa"))
+        w = stack(dict(wa_config, unique_id=f"{engine}_fawa_wa"))
         return f.lookup(key).tolist(), w.lookup(key).tolist()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        assert list(pool.map(pair, ("A", "B"))) == [([True], [True])] * 2
+        assert list(pool.map(pair, ("A", "B"))) == [
+            ([True], [True]),
+            ([False], [False]),
+        ]
     print("PASS T5 two interleaved threads, each WA paired with its own FA")
 
-    validate_explicit_members(stack, directory, key)
+    validate_namespace_map(stack, directory, key)
 
 
 if __name__ == "__main__":

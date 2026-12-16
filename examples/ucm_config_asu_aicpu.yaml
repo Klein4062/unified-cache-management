@@ -27,22 +27,28 @@ ucm_connectors:
         - "eid:00112233445566778899aabbccddee00"
       # Do not set device_id here; each TP worker uses its current ACL logical device.
       asu_shared_provider: 0
-      # Sharing requires asu_shared_members and one distinct kv_ns_id per member.
-      # Members map to kv_ns_ids in list order. Use nonempty,
-      # unique, case-sensitive names without underscores. Each unique_id has
-      # the form <group>_<member>, with a nonempty group.
-      # Every Store in the group must use the same member and ID lists in the same order.
-      # Set up members consecutively on one thread, starting with the client creator
-      # at the head of the list. The Connector must already provide these Stores.
+      # A single unshared Store uses the physical ID below. If omitted, it
+      # uses the external kv_ns_id or defaults to 0.
       asu_shared_client: false
-      # For FAWA, enable sharing, uncomment the next line and set kv_ns_ids to [100, 101].
-      # asu_shared_members: [fa, wa]
-      # For three stores, use [fa, wa, csa] and [100, 101, 102] respectively.
-      # Sharing hashes the decimal text of each integer to a physical NSID.
-      # For [100, 101], the physical IDs are [3487791290, 1384650386].
-      # Check physical IDs for collisions before deployment. Mixed sharing settings
-      # can isolate peers. Changing the setting can make existing cache entries unreachable.
       kv_ns_ids: [1]
+      # For shared FAWA, replace BOTH settings above with the following.
+      # The connector must create both Stores.
+      # asu_shared_client: true
+      # kv_ns_ids:
+      #   '*_fawa_fa': '100'
+      #   '*_fawa_wa': '101'
+      # Each unique_id must match exactly one case-sensitive key (exact ID
+      # or leading * plus a fixed suffix). Only a single Store may use
+      # {'*': '100'} for any nonempty ID. Use distinct nonempty strings.
+      # Both modes hash dictionary values with HashNamespace. Switching modes
+      # with the same mapping preserves access. Migrating from [100] to '100'
+      # changes the physical ID to 3487791290. Plan for cold caches and check
+      # for hash collisions before deployment.
+      # Any member can create the client first. We recommend creating each
+      # group consecutively on one thread and starting with the same member.
+      # On that thread, an unfinished group can share its client with another
+      # engine using the same mapping (key order is ignored). Group prefixes
+      # do not isolate clients, e.g. A_fawa_fa followed by B_fawa_wa.
       asu_sc: false
 
       asu_router_type: "RING_HASH"
